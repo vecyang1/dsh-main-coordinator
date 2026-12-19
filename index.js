@@ -20,6 +20,8 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { createBoard } from './src/host/board.js'
+import { createBoardRemote } from './src/host/board-remote.js'
 import { createRelay } from './src/host/relay.js'
 import { createTools, TOOL_NAMES } from './src/host/tools.js'
 import { COORDINATOR_PROMPT } from './src/host/prompt.js'
@@ -239,13 +241,25 @@ export function apply(ctx) {
   // ------------------------------------------------------------------
   // Tools
   // ------------------------------------------------------------------
+  // Durable dispatch ledger behind the coordinator's "线程看板" strip (client.js).
+  // Optional to consumers: the plugin works without the UI / remote channel.
+  const board = createBoard({ filePath: join(stateDir, 'board.json'), logger })
   const relay = createRelay({
     ctx,
     getCoordinatorId: () => state.coordinatorId,
     logger,
+    board,
   })
   const tools = createTools({ ctx, state, relay, logger, coordinatorDir: workspaceDir })
   for (const tool of tools) ctx.tools.register(tool)
+  // Read-only Typert remote consumed by the coordinator's input-dock board.
+  if (typeof ctx.provide === 'function') {
+    try {
+      createBoardRemote({ board, getCoordinatorId: () => state.coordinatorId, ctx })
+    } catch (error) {
+      logger(`dsh-main-coordinator: 注册线程看板远程服务失败（看板暂不可用）：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
 
   // ------------------------------------------------------------------
   // System prompt context: only the coordinator session sees it

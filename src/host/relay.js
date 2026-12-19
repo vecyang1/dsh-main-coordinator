@@ -44,9 +44,14 @@ const PENDING_TTL_MS = 2 * 60 * 60 * 1000
  */
 
 /**
- * @param {{ctx: any, getCoordinatorId: () => string | undefined, logger?: (message: string) => void}} options
+ * @param {{
+ *   ctx: any,
+ *   getCoordinatorId: () => string | undefined,
+ *   logger?: (message: string) => void,
+ *   board?: any,
+ * }} options
  */
-export function createRelay({ ctx, getCoordinatorId, logger = () => {} }) {
+export function createRelay({ ctx, getCoordinatorId, logger = () => {}, board = undefined }) {
   /** @type {Map<string, Map<string, PendingRecord>>} */
   const pending = new Map()
   /** @type {Map<string, OpenTurn>} */
@@ -85,6 +90,19 @@ export function createRelay({ ctx, getCoordinatorId, logger = () => {} }) {
     // coordinator must not be treated as a dispatched worker turn.
     if (sessionId === getCoordinatorId()) return
     pendingOf(sessionId).set(record.messageId, record)
+    try {
+      board?.open({
+        messageId: record.messageId,
+        sessionId,
+        title: record.title ?? '',
+        workspaceTitle: record.workspaceTitle ?? '',
+        task: record.task ?? '',
+        mode: record.mode ?? '',
+        dispatchedAt: record.dispatchedAt ?? Date.now(),
+      })
+    } catch (error) {
+      logger(`dsh-main-coordinator: 派发看板记录失败：${error instanceof Error ? error.message : String(error)}`)
+    }
   }
 
   /**
@@ -94,8 +112,15 @@ export function createRelay({ ctx, getCoordinatorId, logger = () => {} }) {
   function untrack(sessionId, messageId) {
     const map = pending.get(sessionId)
     if (map === undefined) return
-    map.delete(messageId)
+    const removed = map.delete(messageId)
     if (map.size === 0) pending.delete(sessionId)
+    if (removed) {
+      try {
+        board?.cancel(messageId)
+      } catch (error) {
+        logger(`dsh-main-coordinator: 派发看板取消失败：${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
   }
 
   /**
@@ -205,29 +230,40 @@ export function createRelay({ ctx, getCoordinatorId, logger = () => {} }) {
       records.delete(id)
       const answer = turn.text.trim()
       if (reason?.kind === 'completed') {
+        const summary = answer !== '' ? answer : '（本轮已完成，但没有文本输出）'
+        board?.settle(record.messageId, 'done', summary)
         enqueue({
           sessionId,
           title: record.title ?? '',
           workspaceTitle: record.workspaceTitle ?? '',
           outcome: 'completed',
-          summary: answer !== '' ? answer : '（本轮已完成，但没有文本输出）',
+          summary,
         })
       } else {
         const detail = describeReasonDetail(reason)
         const label = statusLabel(typeof reason?.kind === 'string' ? reason.kind : undefined)
         const tail = answer !== '' ? `\n失败前最后的助手输出：${clip(answer, 500)}` : ''
+        const summary = `${label}${detail !== '' ? `：${detail}` : ''}${tail}`
+        board?.settle(record.messageId, 'failed', summary)
         enqueue({
           sessionId,
           title: record.title ?? '',
           workspaceTitle: record.workspaceTitle ?? '',
           outcome: 'failed',
-          summary: `${label}${detail !== '' ? `：${detail}` : ''}${tail}`,
+          summary,
         })
       }
     }
     const now = Date.now()
     for (const [id, record] of records) {
-      if (now - record.dispatchedAt > PENDING_TTL_MS) records.delete(id)
+      if (now - record.dispatchedAt > PENDING_TTL_MS) {
+        records.delete(id)
+        try {
+          board?.expire(id)
+        } catch (error) {
+          logger(`dsh-main-coordinator: 派发看板过期记录失败：${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
     }
     if (records.size === 0) pending.delete(sessionId)
   }
@@ -248,13 +284,19 @@ export function createRelay({ ctx, getCoordinatorId, logger = () => {} }) {
     const records = pending.get(sessionId)
     if (records === undefined || records.size === 0) return
     pending.delete(sessionId)
+    const summary = '目标会话在任务完成前被销毁或关闭（可能被归档、卸载或宿主重启）；本轮没有正常结束。可用 mc_thread_status / mc_read_thread 确认后重新派发。'
     for (const record of records.values()) {
+      try {
+        board?.settle(record.messageId, 'failed', summary)
+      } catch (error) {
+        logger(`dsh-main-coordinator: 派发看板标记失败状态出错：${error instanceof Error ? error.message : String(error)}`)
+      }
       enqueue({
         sessionId,
         title: record.title ?? '',
         workspaceTitle: record.workspaceTitle ?? '',
         outcome: 'failed',
-        summary: '目标会话在任务完成前被销毁或关闭（可能被归档、卸载或宿主重启）；本轮没有正常结束。可用 mc_thread_status / mc_read_thread 确认后重新派发。',
+        summary,
       })
     }
   }

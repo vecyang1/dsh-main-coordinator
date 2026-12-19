@@ -37,7 +37,7 @@ function collectKeywords(schema, found = new Map()) {
   return found
 }
 
-test('TOOL_NAMES lists the nine mc_* tools in the documented order', () => {
+test('TOOL_NAMES lists the eight mc_* tools in the documented order', () => {
   assert.deepEqual(TOOL_NAMES, [
     'mc_layout',
     'mc_list_workspaces',
@@ -47,7 +47,6 @@ test('TOOL_NAMES lists the nine mc_* tools in the documented order', () => {
     'mc_read_thread',
     'mc_send_message',
     'mc_spawn_thread',
-    'mc_wait_threads',
   ])
 })
 

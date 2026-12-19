@@ -7,9 +7,10 @@ A pinned lead-agent window for [DeepSeek Harness](https://github.com/deepseek-ai
 ## What you get
 
 - One pinned thread **《主协调 · Main Coordinator》** at the top of the sidebar (it belongs to no workspace and sits pinned under “未分组”). Its working directory is `~/.dsh/main-coordinator/workspace`, but that directory is **never registered as a DSH workspace** — so the coordinator stays unique: the sidebar offers no “new thread” button beside it, and no second thread can slip into the coordinator's own space. Pinning and the title go through the host's own `workspaceRegistry` / `sessionController`, like a thread pinned by hand.
-- A set of nine `mc_*` coordination tools that only the coordinator thread can see. **The coordinator is a dispatcher, never a worker**: it cannot run commands, read or edit files, search the web or drive the desktop — those execution tools are hidden from its view (`agent.ctx.tools.restrict({ allow })`) and any remaining one is refused by a hard guard (`agent.ctx.tools.guard`). Every other agent gets the nine `mc_*` tools denied, so ordinary threads can neither see them nor call them.
+- A set of eight `mc_*` coordination tools that only the coordinator thread can see. **The coordinator is a dispatcher, never a worker**: it cannot run commands, read or edit files, search the web or drive the desktop — those execution tools are hidden from its view (`agent.ctx.tools.restrict({ allow })`) and any remaining one is refused by a hard guard (`agent.ctx.tools.guard`). Every other agent gets the eight `mc_*` tools denied, so ordinary threads can neither see them nor call them.
 - A coordinator-only system prompt (identity, tool map, working method, boundaries) injected only into that thread.
 - **Thread reports**: when a thread you dispatched to finishes its turn, the coordinator receives a compact `【线程回报】` message (outcome, summary, thread id, workspace) and wakes up to fold it into the plan. Reports are tied to the exact dispatched message, so an unrelated turn started by a human in that thread does not produce a false report.
+- **Dispatch board (`线程看板`)**: a thin strip above the coordinator's composer (only in the coordinator thread) showing what it dispatched: `进行中 N` / `已完成 N`, expandable to rows with task text, thread, workspace, time and outcome; clicking a row opens that thread. It reads a durable copy of the dispatch ledger (`~/.dsh/main-coordinator/board.json`, last ~80 finished rows), so it survives restarts. The coordinator dispatches and ends its turn; there is no blocking wait tool.
 - **Self-healing state**: if the coordinator thread is archived or missing, the plugin creates a fresh one, names it `主协调 · Main Coordinator`, pins it and keeps going.
 
 ## Requirements
@@ -47,7 +48,7 @@ Open **《主协调 · Main Coordinator》** and talk to it as your planning des
 - "Create a new thread in workspace `2026-12-17 dsh` to do the following: …"
 - "That report looks wrong — re-read the thread and tell the worker exactly what to fix."
 
-The coordinator will usually start with `mc_layout` to see the whole board, then `mc_list_threads` / `mc_search_threads` to locate targets, `mc_read_thread` to read context, `mc_send_message` or `mc_spawn_thread` to dispatch, and simply continue when reports arrive. `mc_wait_threads` is available when it needs to block on a specific set before replying.
+The coordinator will usually start with `mc_layout` to see the whole board, then `mc_list_threads` / `mc_search_threads` to locate targets, `mc_read_thread` to read context, `mc_send_message` or `mc_spawn_thread` to dispatch, and then **end its turn immediately**. Each worker's report arrives as a new message that wakes the coordinator again. There is deliberately no blocking wait tool: holding a turn while waiting on one thread would stall every other report and user message.
 
 ## Tools
 
@@ -63,11 +64,9 @@ Only the coordinator thread can see these. Tool descriptions and the coordinator
 | `mc_read_thread` | Reads the last N turns of a thread (user/assistant text plus the number of tool calls per turn), for checking background, progress and deliverable quality. |
 | `mc_send_message` | Sends a task, follow-up or correction to any thread. Target by `session_id` or by `title` (plus optional `workspace`). Mode `steer` (default) wakes an idle thread immediately and joins a busy thread's current turn; `followup` queues for its next turn. |
 | `mc_spawn_thread` | Creates a new thread in a chosen workspace (when omitted, the most recently updated real workspace is used; the coordinator directory and “主协调台” are always refused) and immediately dispatches its first task; optional `title`. |
-| `mc_wait_threads` | Explicitly waits for threads to finish their current turn (up to 240 seconds). Normally unnecessary — reports arrive on their own. |
-
 All arguments are validated against the host's supported JSON Schema subset (`type`, `properties`, `required`, `additionalProperties`, `enum`, `items`, `description`).
 
-**Dispatch boundary**: the coordinator thread has exactly these nine tools. `agent.ctx.tools.restrict({ allow: TOOL_NAMES })` removes bash, file, web, subagent and other execution tools from its view. DSH's CUA provider includes a `cua_run_code` program entry in each agent's own tool layer (and `tools.restrict` by design never masks a scope's own inclusions), so the plugin drops that inclusion on the coordinator and adds a name-whitelist `agent.ctx.tools.guard` that refuses every call outside `mc_*` with a hint to dispatch it to a worker thread. Investigation, debugging, fixes, report files and tests are always handed off through `mc_spawn_thread` / `mc_send_message`; the coordinator only reads threads and reports (`mc_read_thread` / `mc_search_threads` / `mc_thread_status`) and folds them into an answer.
+**Dispatch boundary**: the coordinator thread has exactly these eight tools. `agent.ctx.tools.restrict({ allow: TOOL_NAMES })` removes bash, file, web, subagent and other execution tools from its view. DSH's CUA provider includes a `cua_run_code` program entry in each agent's own tool layer (and `tools.restrict` by design never masks a scope's own inclusions), so the plugin drops that inclusion on the coordinator and adds a name-whitelist `agent.ctx.tools.guard` that refuses every call outside `mc_*` with a hint to dispatch it to a worker thread. Investigation, debugging, fixes, report files and tests are always handed off through `mc_spawn_thread` / `mc_send_message`; the coordinator only reads threads and reports (`mc_read_thread` / `mc_search_threads` / `mc_thread_status`) and folds them into an answer.
 
 ## How reports work
 
@@ -77,9 +76,12 @@ All arguments are validated against the host's supported JSON Schema subset (`ty
 4. Reports that finish close together are merged into one message; delivery failures are retried with backoff.
 5. Delivery uses `sessionController.resolveAgent(coordinatorId).followup(createUserMessage(...))`: if the coordinator is busy the report queues for its next turn; if it is idle the report wakes it. Turns of the coordinator itself are skipped, and dispatches cannot report to themselves.
 
+Each dispatch is also written to the board ledger with `status: "running"` and settled (`done` / `failed` + summary) at the same moment the report is built; the coordinator's client strip polls a read-only remote (`remote.mainCoordinator.board()`) while it is visible. Without the UI (non-web profile) the tools still work; the ledger is just an optional read model.
+
 ## State and self-healing
 
 - `~/.dsh/main-coordinator/state.json` holds `{ version, coordinatorId, workspaceId, updatedAt }`; `workspaceId` is kept only for compatibility and is now always `undefined`.
+- `~/.dsh/main-coordinator/board.json` holds the dispatch board (`{ version, tasks }`, newest rows kept; rows that were `running` when the host went away load as interrupted).
 - On load the plugin first removes the legacy `主协调台` workspace registration (`workspaceRegistry.delete`; directory and logs are kept), then reuses the persisted coordinator thread. If it was archived or no longer exists, the plugin creates a new coordinator thread (with `cwd` = `~/.dsh/main-coordinator/workspace` and **no** `workspaceId`), renames it `主协调 · Main Coordinator` and pins it.
 - When creating the coordinator the plugin writes `coordinatorId` into runtime state *before* calling `sessionController.create({ cwd: workspaceDir, sessionId })`, so the tool gate on `agent/created` recognises the new thread as the coordinator. (An agent whose tools were restricted cannot be un-restricted later; the restriction lives as long as the agent.)
 - The relay queue is in-memory only. If DSH restarts while a dispatched thread is mid-turn, that turn's report is lost; the coordinator can recover by reading the thread again with `mc_thread_status` / `mc_read_thread`.
@@ -88,13 +90,16 @@ All arguments are validated against the host's supported JSON Schema subset (`ty
 
 | File | Role |
 | --- | --- |
-| `index.js` | Plugin entry (`name`, `inject: ['tools', 'systemPrompt']`, `apply`). Waits for `workspaceRegistry` / `sessionController`, loads or creates coordinator state, injects the system prompt for the coordinator only, registers the tools, gates them on non-coordinator agents, wires the relay and re-checks on `agent/disposed`. |
-| `src/host/tools.js` | The nine `mc_*` tools; catalog building merges workspace membership from `workspaceRegistry`, thread summaries from `sessionController.list()`, and titles from `sessionQuery.readTitleSnapshots()`. |
-| `src/host/relay.js` | Track, settle, merge and deliver thread reports. |
+| `index.js` | Plugin entry (`name`, `inject: ['tools', 'systemPrompt']`, `apply`). Waits for `workspaceRegistry` / `sessionController`, loads or creates coordinator state, injects the system prompt for the coordinator only, registers the tools, gates them on non-coordinator agents, wires the board, the relay and the board remote, and re-checks on `agent/disposed`. |
+| `src/host/tools.js` | The eight `mc_*` tools; catalog building merges workspace membership from `workspaceRegistry`, thread summaries from `sessionController.list()`, and titles from `sessionQuery.readTitleSnapshots()`. |
+| `src/host/board.js` | Durable dispatch ledger (`board.json`): open / settle / cancel / failSession / expire / list. |
+| `src/host/board-remote.js` | Read-only `board()` remote (`remote.mainCoordinator`) consumed by the client strip. |
+| `src/host/relay.js` | Track, settle, merge and deliver thread reports; keeps the board in sync. |
+| `client.js` | Browser half: registers the coordinator-only `线程看板` strip on `conversation.input.dock`. |
 | `src/host/transcript.js` | Reads `sessionQuery.readSession` events and folds them into turns (user/assistant text, tool-call counts, outcome mapping, rendering, size limits). |
 | `src/host/message.js` | User-message construction, text extraction, time/truncation helpers. |
 | `src/host/prompt.js` | Coordinator-only system prompt. |
-| `test/core.test.mjs`, `test/tools.test.mjs` | `node --test test/*.test.mjs` — transcript folding, relay settlement, tool contract and prompt coverage. |
+| `test/core.test.mjs`, `test/tools.test.mjs`, `test/board.test.mjs` | `node --test test/*.test.mjs` — transcript folding, relay settlement, tool contract, prompt coverage, board ledger and client registration. |
 
 ## Permissions and privacy
 
@@ -110,7 +115,7 @@ All arguments are validated against the host's supported JSON Schema subset (`ty
 - **Text only**: `mc_read_thread` returns user/assistant text and tool-call counts — not tool arguments/results, images or attachments.
 - **Guard relies on host APIs**: `agent.ctx.tools.restrict` and `agent.ctx.tools.guard` are public host APIs; dropping the CUA provider's `cua_run_code` inclusion from the agent's own tool layer relies on the current DSH tools-layer internals. If a future DSH change makes that cleanup unavailable, the hard guard still refuses every non-`mc_*` call (the tool may reappear in the list but stays uncallable).
 - **One coordinator per profile**, stored under `~/.dsh/main-coordinator`.
-- **No visual sidebar badge**: the plugin adds no UI of its own; the pinned state is stored by the host. If a sidebar plugin hides or reorders pinned threads, the coordinator may only be visible under “未分组”.
+- **The only UI is the dock strip**: `线程看板` renders above the coordinator's composer in web/desktop profiles; the sidebar itself is untouched (the pinned state is stored by the host). If a sidebar plugin hides or reorders pinned threads, the coordinator may only be visible under “未分组”.
 
 ## Development
 

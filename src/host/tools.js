@@ -23,7 +23,6 @@ export const TOOL_NAMES = [
   'mc_read_thread',
   'mc_send_message',
   'mc_spawn_thread',
-  'mc_wait_threads',
 ]
 
 const LIST_LIMIT_DEFAULT = 50
@@ -31,7 +30,6 @@ const LIST_LIMIT_MAX = 200
 const SEARCH_LIMIT_DEFAULT = 15
 const SEARCH_LIMIT_MAX = 40
 const STATUS_MAX = 16
-const WAIT_MAX_SECONDS = 240
 const MESSAGE_MAX = 20000
 
 /** @param {unknown} value */
@@ -344,7 +342,7 @@ export function createTools({ ctx, state, relay, logger = () => {}, coordinatorD
         if (running.length > 14) lines.push(`…另有 ${running.length - 14} 个运行中的线程（用 mc_list_threads 查看）`)
       }
       lines.push('')
-      lines.push('工作流：mc_list_threads / mc_search_threads 找线程 → mc_read_thread 读上下文 → mc_send_message 派发 → 回合结束自动收到【线程回报】（也可 mc_thread_status 查看状态、mc_wait_threads 等待）。')
+      lines.push('工作流：mc_list_threads / mc_search_threads 找线程 → mc_read_thread 读上下文 → mc_send_message 派发 → 结束本回合。目标回合结束时【线程回报】会自动进来并唤醒你；mc_thread_status 只用于主动查看状态，不要轮询或阻塞等待。')
       return lines.join('\n')
     },
   }
@@ -775,6 +773,7 @@ export function createTools({ ctx, state, relay, logger = () => {}, coordinatorD
         messageId: message.id,
         title: target.title,
         workspaceTitle: target.workspaceTitle,
+        task: args.message,
         dispatchedAt: Date.now(),
         mode,
       })
@@ -790,7 +789,7 @@ export function createTools({ ctx, state, relay, logger = () => {}, coordinatorD
       lines.push(`已派发 → 《${oneLine(titleText, 120)}》 · ${target.sessionId}`)
       lines.push(`工作区：${target.workspaceTitle || '未分组'} · 投递模式：${mode === 'steer' ? 'steer（下一步注入）' : 'followup（下一回合）'} · 派发时状态：${wasIdle ? '空闲，将立即开始新一轮' : '运行中，消息会并入它的执行流程'}`)
       lines.push(`任务：${clip(args.message.trim(), 500)}`)
-      lines.push(`回报：目标本轮结束（成功或失败）时，你会自动收到一条【线程回报】。不用轮询；需要等待可调用 mc_wait_threads。`)
+      lines.push('回报：目标本轮结束（成功或失败）时，你会自动收到一条【线程回报】。派发后直接结束本回合，不要轮询或阻塞等待——回报会自动唤醒你。')
       return lines.join('\n')
     },
   }
@@ -866,6 +865,7 @@ export function createTools({ ctx, state, relay, logger = () => {}, coordinatorD
         messageId: message.id,
         title,
         workspaceTitle: typeof ws.title === 'string' ? ws.title : '',
+        task: args.message,
         dispatchedAt: Date.now(),
         mode: 'steer',
       })
@@ -879,81 +879,7 @@ export function createTools({ ctx, state, relay, logger = () => {}, coordinatorD
       lines.push(`已新建并派发 → 《${oneLine(title || '（待自动命名）', 120)}》 · ${sessionId}`)
       lines.push(`工作区：${ws.title || '（未命名）'} · 投递模式：steer（立即开始首轮）`)
       lines.push(`任务：${clip(args.message.trim(), 500)}`)
-      lines.push('回报：它本轮结束（成功或失败）时，你会自动收到一条【线程回报】。不用轮询；需要等待可调用 mc_wait_threads。')
-      return lines.join('\n')
-    },
-  }
-
-  // ------------------------------------------------------------------
-  // mc_wait_threads
-  // ------------------------------------------------------------------
-  const waitThreadsTool = {
-    name: 'mc_wait_threads',
-    description: '等待一个或多个线程完成当前回合（运行中状态消失且没有等待回报的派发），最多等待若干秒。通常不需要：回报会自动送达。需要在一个回合内按顺序衔接下一步（A 完成后马上用结果派发 B）时使用。',
-    parameters: {
-      type: 'object',
-      properties: {
-        session_ids: { type: 'array', items: { type: 'string' }, description: '可选：要等待的 session id 或唯一前缀。省略时等待所有有派发等待回报的线程。' },
-        timeout_seconds: { type: 'integer', description: `可选：最长等待秒数（默认 120，最大 ${WAIT_MAX_SECONDS}）。` },
-      },
-      additionalProperties: false,
-    },
-    output: textOutput((_args, value) => value),
-    isConcurrencySafe: () => false,
-    async execute(args, exec) {
-      if (args?.session_ids !== undefined && (!Array.isArray(args.session_ids) || args.session_ids.some((x) => typeof x !== 'string'))) {
-        throw new Error('mc_wait_threads: session_ids 必须是字符串数组')
-      }
-      const { controller } = requireServices()
-      const timeoutSec = clampInt(args?.timeout_seconds, 1, WAIT_MAX_SECONDS, 120)
-      let catalog = await buildCatalog()
-      /** @type {string[]} */
-      let ids = []
-      if (Array.isArray(args?.session_ids) && args.session_ids.length > 0) {
-        ids = args.session_ids.map((raw) => resolveThread(catalog.threads, { session_id: raw }).sessionId)
-      } else {
-        ids = catalog.threads.filter((t) => relay.hasPending(t.sessionId)).map((t) => t.sessionId)
-      }
-      const unique = [...new Set(ids)]
-      if (unique.length === 0) return '当前没有等待中的派发，也没有可等待的线程。用 mc_thread_status 查看运行中的线程。'
-      const started = Date.now()
-      const deadline = started + timeoutSec * 1000
-      const aborted = () => exec?.signal?.aborted === true
-      let timedOut = true
-      for (;;) {
-        if (aborted()) {
-          return `已取消等待（已等 ${Math.round((Date.now() - started) / 1000)} 秒）。目标线程仍在继续，回报仍会自动送达。`
-        }
-        const summaries = await liveSummaries(controller)
-        const running = new Set(summaries.filter((s) => s.running === true).map((s) => s.sessionId))
-        const stillRunning = unique.filter((id) => running.has(id))
-        const pendingIds = unique.filter((id) => relay.hasPending(id))
-        if (stillRunning.length === 0 && pendingIds.length === 0) {
-          timedOut = false
-          break
-        }
-        if (Date.now() >= deadline) break
-        await new Promise((resolve) => setTimeout(resolve, 1000))
-      }
-      // Re-read catalog once for updated statuses/titles.
-      catalog = await buildCatalog()
-      const byId = new Map(catalog.threads.map((t) => [t.sessionId, t]))
-      const summaries = await liveSummaries(controller)
-      const runningNow = new Set(summaries.filter((s) => s.running === true).map((s) => s.sessionId))
-      const spent = Math.round((Date.now() - started) / 1000)
-      const lines = []
-      if (timedOut) {
-        const pendingIds = unique.filter((id) => relay.hasPending(id) || runningNow.has(id))
-        lines.push(`等待 ${spent} 秒后超时：还有 ${pendingIds.length} 个线程在运行或等待回报。报告会自动送达，不必重复等待。`)
-        for (const id of pendingIds) lines.push(`- ${shortThreadLine(byId.get(id) ?? { sessionId: id, running: runningNow.has(id), updatedAt: 0 })}`)
-      } else {
-        lines.push(`等待完成（用了 ${spent} 秒）：${unique.length} 个目标线程都已结束本轮。`)
-        for (const id of unique) {
-          const t = byId.get(id)
-          lines.push(`- ${t !== undefined ? shortThreadLine(t) : `${id} · 已结束`}`)
-        }
-        lines.push('各线程的【线程回报】会在片刻内进入你的收件箱；如果本回合还没看到，就等回报消息到达后再汇总。')
-      }
+      lines.push('回报：它本轮结束（成功或失败）时，你会自动收到一条【线程回报】。派发后直接结束本回合，不要轮询或阻塞等待——回报会自动唤醒你。')
       return lines.join('\n')
     },
   }
@@ -967,6 +893,5 @@ export function createTools({ ctx, state, relay, logger = () => {}, coordinatorD
     readThreadTool,
     sendMessageTool,
     spawnThreadTool,
-    waitThreadsTool,
   ]
 }

@@ -7,9 +7,10 @@ English: [README.md](README.md)
 ## 它带来什么
 
 - 一条置顶线程 **《主协调 · Main Coordinator》**，固定在侧边栏最上方（它不属于任何工作区，列在“未分组”里并被置顶）。它的工作目录是 `~/.dsh/main-coordinator/workspace`，但**不会**注册成 DSH 工作区——所以主协调永远是唯一的：侧边栏不会在它旁边出现“新建线程”按钮，没有第二条线程能混进主协调台。置顶与标题走宿主自己的 `workspaceRegistry` / `sessionController`，与手动置顶的线程一致。
-- 一组 9 个 `mc_*` 调度工具，只对主协调线程可见。**主协调是纯调度员**：它不能执行命令、读写文件、联网或操作桌面——这些执行类工具对它要么被隐藏（`agent.ctx.tools.restrict({ allow })`），要么被硬守卫拦下（`agent.ctx.tools.guard`）；其他 agent 则被 deny 掉这 9 个 `mc_*` 工具，普通线程既看不到、也调不到。
+- 一组 8 个 `mc_*` 调度工具，只对主协调线程可见。**主协调是纯调度员**：它不能执行命令、读写文件、联网或操作桌面——这些执行类工具对它要么被隐藏（`agent.ctx.tools.restrict({ allow })`），要么被硬守卫拦下（`agent.ctx.tools.guard`）；其他 agent 则被 deny 掉这 8 个 `mc_*` 工具，普通线程既看不到、也调不到。
 - 只注入主协调线程的系统提示（身份、工具表、工作方式、边界）。
 - **线程回报**：派发出去的目标线程跑完一个回合后，主协调会收到一条紧凑的 `【线程回报】`（结局、摘要、线程 id、工作区）并醒来处理。回报绑定到具体的派发消息 id——人类在该线程里发起的无关回合不会触发误报。
+- **线程看板**：主协调输入框上方的一条细条（只在协调线程里出现），展示它派发了什么：`进行中 N` / `已完成 N`，可展开为行（任务说明、线程、工作区、时间、结局），点击某行打开该线程。它读取持久化的派发账本（`~/.dsh/main-coordinator/board.json`，保留最近约 80 条已结束行），重启后仍在。主协调派发完就结束回合，没有阻塞等待工具。
 - **自愈状态**：协调线程被归档或不存在时，插件会新建一个，改名 `主协调 · Main Coordinator` 并置顶，然后继续工作。
 
 ## 环境要求
@@ -47,7 +48,7 @@ dsh plugin --profile desktop add github:vecyang1/dsh-main-coordinator
 - 「给 `2026-12-17 dsh` 工作区新建一个线程做这件事：……」
 - 「这份回报不对，去读一下那个线程，然后告诉 worker 具体要改什么。」
 
-主协调通常会先用 `mc_layout` 看全局，再用 `mc_list_threads` / `mc_search_threads` 找目标、`mc_read_thread` 读上下文、`mc_send_message` 或 `mc_spawn_thread` 派发，然后在回报到达时继续。需要在回复前等某几个线程时可用 `mc_wait_threads`。
+主协调通常会先用 `mc_layout` 看全局，再用 `mc_list_threads` / `mc_search_threads` 找目标、`mc_read_thread` 读上下文、`mc_send_message` 或 `mc_spawn_thread` 派发，然后**立即结束本回合**——各线程的【线程回报】会自动作为新消息唤醒它继续处理。插件不提供任何阻塞等待工具：不要在一个回合里干等其他线程，否则其他线程和新消息都会被卡住。
 
 ## 工具（只对主协调可见）
 
@@ -61,11 +62,9 @@ dsh plugin --profile desktop add github:vecyang1/dsh-main-coordinator
 | `mc_read_thread` | 读取某线程最近 N 个回合（用户/助手文本 + 每轮工具调用次数），用于核对背景、进度与交付质量。 |
 | `mc_send_message` | 向任意线程派发任务/追问/纠偏。`session_id` 或 `title`（可加 `workspace`）定位；默认 `steer`（空闲立即开工、忙时并入当前回合），`followup` 排到下一回合。 |
 | `mc_spawn_thread` | 在指定工作区**新建**线程并立即派发首条任务（可给 `title`；`workspace` 省略时自动选最近更新的真实工作区；主协调目录与“主协调台”永远被拒绝）。 |
-| `mc_wait_threads` | 显式等待若干线程跑完当前回合（最多 240 秒）；一般不用等，回报会自动送达。 |
-
 所有参数都通过宿主支持的 JSON Schema 子集校验（`type`、`properties`、`required`、`additionalProperties`、`enum`、`items`、`description`）。
 
-**调度边界**：主协调线程只有这 9 个工具。`agent.ctx.tools.restrict({ allow: TOOL_NAMES })` 把 bash、文件、联网、子代理等执行工具从它的视图里移除；DSH 的 CUA provider 会为每个 agent 在自身工具层 include 一个 `cua_run_code`（`tools.restrict` 按设计不遮盖本 scope 自己的 include），插件会在协调线程上移除这个 include，并再加一层按名白名单的 `agent.ctx.tools.guard`——任何不是 `mc_*` 的调用都会被拒绝并提示「请派给工作线程」。调查、排障、修复、写报告、跑测试一律经 `mc_spawn_thread` / `mc_send_message` 外包；主协调只读线程与回报（`mc_read_thread` / `mc_search_threads` / `mc_thread_status`）并汇总答复。
+**调度边界**：主协调线程只有这 8 个工具。`agent.ctx.tools.restrict({ allow: TOOL_NAMES })` 把 bash、文件、联网、子代理等执行工具从它的视图里移除；DSH 的 CUA provider 会为每个 agent 在自身工具层 include 一个 `cua_run_code`（`tools.restrict` 按设计不遮盖本 scope 自己的 include），插件会在协调线程上移除这个 include，并再加一层按名白名单的 `agent.ctx.tools.guard`——任何不是 `mc_*` 的调用都会被拒绝并提示「请派给工作线程」。调查、排障、修复、写报告、跑测试一律经 `mc_spawn_thread` / `mc_send_message` 外包；主协调只读线程与回报（`mc_read_thread` / `mc_search_threads` / `mc_thread_status`）并汇总答复。
 
 ## 回报机制（relay）
 
@@ -75,9 +74,12 @@ dsh plugin --profile desktop add github:vecyang1/dsh-main-coordinator
 4. 同一时刻完成的多条回报合并成一条消息；投递失败按退避重试。
 5. 投递走 `sessionController.resolveAgent(coordinatorId).followup(createUserMessage(...))`：协调线程忙时排到下一回合，空闲时立即唤醒。协调线程自己的回合会被跳过，也不会给自己发回报。
 
+每次派发也会以 `status: "running"` 写入看板账本，并在生成回报的同一时刻结算（`done` / `failed` + 摘要）；协调线程的客户端细条在可见时轮询只读远程 `remote.mainCoordinator.board()`。没有 UI 的 profile（非 web）里工具照常工作，账本只是可选的只读视图。
+
 ## 状态与自愈
 
 - `~/.dsh/main-coordinator/state.json`：`{ version, coordinatorId, workspaceId, updatedAt }`。`workspaceId` 仅为向后兼容保留，现在恒为 `undefined`。
+- `~/.dsh/main-coordinator/board.json`：派发看板（`{ version, tasks }`，只保留最近的已结束行；宿主重启时仍为 `running` 的行会以「中断」载入）。
 - 插件加载时先移除遗留的“主协调台”工作区登记（`workspaceRegistry.delete`；目录与日志保留），再复用持久化的协调线程；若它被归档或不存在，则新建一个（`cwd` 为 `~/.dsh/main-coordinator/workspace`，**不**传 `workspaceId`），改名 `主协调 · Main Coordinator` 并置顶。
 - 新建协调线程时，插件会**先**把 `coordinatorId` 写入运行时 state，**再**调用 `sessionController.create({ cwd: workspaceDir, sessionId })`，保证 `agent/created` 上的工具门禁能认出它是协调线程。（被 restrict 过的 agent 无法事后解除限制——restriction 与 agent 同生命周期。）
 - relay 队列只在内存里。若某个已派发线程运行期间 DSH 重启，这一轮的回报会丢；协调线程可用 `mc_thread_status` / `mc_read_thread` 重新读取。
@@ -87,12 +89,15 @@ dsh plugin --profile desktop add github:vecyang1/dsh-main-coordinator
 | 文件 | 作用 |
 | --- | --- |
 | `index.js` | 插件入口（`name`、`inject: ['tools', 'systemPrompt']`、`apply`）：等待 `workspaceRegistry` / `sessionController` → 读取或创建协调状态 → 只给协调线程注入系统提示 → 注册工具 → 给非协调 agent 加工具门禁 → 启动 relay → 在 `agent/disposed` 等时机复查。 |
-| `src/host/tools.js` | 9 个 `mc_*` 工具；会话目录合并 `workspaceRegistry` 工作区关系、`sessionController.list()` 摘要与 `sessionQuery.readTitleSnapshots()` 标题。 |
-| `src/host/relay.js` | 线程回报的跟踪 / 结算 / 合并 / 投递。 |
+| `src/host/tools.js` | 8 个 `mc_*` 工具；会话目录合并 `workspaceRegistry` 工作区关系、`sessionController.list()` 摘要与 `sessionQuery.readTitleSnapshots()` 标题。 |
+| `src/host/board.js` | 持久化派发账本（`board.json`）：open / settle / cancel / failSession / expire / list。 |
+| `src/host/board-remote.js` | 只读 `board()` 远程（`remote.mainCoordinator`），供客户端细条读取。 |
+| `src/host/relay.js` | 线程回报的跟踪 / 结算 / 合并 / 投递，并同步看板。 |
+| `client.js` | 浏览器半边：在 `conversation.input.dock` 注册仅协调线程可见的「线程看板」细条。 |
 | `src/host/transcript.js` | 读取 `sessionQuery.readSession` 事件并折叠为回合（用户/助手文本、工具调用计数、结局映射、渲染、长度限制）。 |
 | `src/host/message.js` | 用户消息构造、文本提取、时间与截断小工具。 |
 | `src/host/prompt.js` | 主协调系统提示。 |
-| `test/core.test.mjs`、`test/tools.test.mjs` | `node --test test/*.test.mjs`：转写折叠、relay 结算、工具契约与提示覆盖。 |
+| `test/core.test.mjs`、`test/tools.test.mjs`、`test/board.test.mjs` | `node --test test/*.test.mjs`：转写折叠、relay 结算、工具契约、提示覆盖、看板账本与客户端注册。 |
 
 ## 权限与隐私
 
@@ -108,7 +113,7 @@ dsh plugin --profile desktop add github:vecyang1/dsh-main-coordinator
 - **纯文本**：`mc_read_thread` 返回用户/助手文本与工具调用计数，不含工具参数/结果、图片或附件。
 - **守卫依赖宿主 API**：`agent.ctx.tools.restrict` 与 `agent.ctx.tools.guard` 是宿主公开 API；移除 CUA 在自身工具层的 `cua_run_code` include 依赖当前 DSH 的 tools 层内部结构，若未来 DSH 改动导致该清理失效，硬守卫仍会拒绝任何非 `mc_*` 调用（工具可能重新出现在列表里，但调不动）。
 - **每个 profile 一个协调线程**，状态在 `~/.dsh/main-coordinator`。
-- **没有自己的侧边栏 UI**：置顶状态由宿主保存；如果某个侧边栏插件隐藏或重排了置顶线程，协调线程可能只在“未分组”里可见。
+- **唯一的 UI 是输入框细条**：`线程看板` 只渲染在 web / desktop profile 的协调线程输入框上方；侧边栏本身不改动（置顶状态由宿主保存）。如果某个侧边栏插件隐藏或重排了置顶线程，协调线程可能只在“未分组”里可见。
 
 ## 开发
 

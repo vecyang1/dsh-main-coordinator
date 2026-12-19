@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-19
+
+### Added
+
+- **线程看板 (dispatch board)**: a coordinator-only strip above the composer (`conversation.input.dock`) showing what the Main Coordinator dispatched — `进行中 N` / `已完成 N`, expandable into rows with task text, thread, workspace, time and outcome; clicking a row opens that thread. Backed by a durable ledger at `~/.dsh/main-coordinator/board.json` (newest ~80 finished rows; rows that were running when the host went away load as interrupted) and a read-only remote `remote.mainCoordinator.board()`. The browser half is `client.js`, declared via `package.json` → `dsh.client`.
+- `src/host/board.js` and `src/host/board-remote.js` (host ledger + Typert remote); relay keeps the board in sync on dispatch, settlement, cancellation, expiry and session disposal.
+
+### Removed
+
+- **`mc_wait_threads`** (nine tools → eight). Blocking inside a turn while waiting on one thread stalled every other report and user message; the coordinator now dispatches and ends its turn, and each `【线程回报】` wakes it again. Prompt and tool text updated; README (EN / zh-CN) updated.
+
+### Tests
+
+- 15 tests pass (added `test/board.test.mjs`: ledger lifecycle, relay ↔ board sync, board remote, client registration).
+
 ## [0.1.2] - 2026-12-19
 
 ### Fixed

@@ -1,0 +1,207 @@
+/**
+ * Dispatch board: a durable ledger of what the Main Coordinator dispatched and
+ * how each dispatched turn ended.
+ *
+ * The relay owns the truthful lifecycle — a task is only settled when its
+ * message is actually consumed by a turn (see relay.js). This store only keeps
+ * the last few dozen rows so the coordinator's UI can show "进行中 / 已完成"
+ * at a glance, across host restarts. It is not a source of truth for the
+ * coordinator's work: the threads themselves are.
+ *
+ * Data lives at `$DSH_HOME/main-coordinator/board.json`.
+ */
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
+
+const VERSION = 1
+const MAX_FINISHED = 80
+const MAX_TASK_CHARS = 600
+const MAX_SUMMARY_CHARS = 1200
+const INTERRUPTED_SUMMARY = '宿主重启或插件重载前没有收到本轮回报（中断）；任务可能已经完成，可用 mc_read_thread 确认。'
+const EXPIRED_SUMMARY = '派发后长时间没有产生可追踪的回合（消息可能没有送达或回合从未开始）。'
+
+/** @param {unknown} value */
+function asText(value) {
+  return typeof value === 'string' ? value : ''
+}
+
+/** @param {string} value @param {number} limit */
+function clipText(value, limit) {
+  const text = value.trim()
+  return text.length > limit ? `${text.slice(0, limit - 1)}…` : text
+}
+
+/**
+ * @param {unknown} raw
+ * @returns {any | undefined}
+ */
+function normalizeTask(raw) {
+  if (raw === null || typeof raw !== 'object') return undefined
+  const entry = /** @type {Record<string, any>} */ (raw)
+  const messageId = asText(entry.messageId)
+  const sessionId = asText(entry.sessionId)
+  if (messageId === '' || sessionId === '') return undefined
+  const status = entry.status === 'running' || entry.status === 'done' || entry.status === 'failed' ? entry.status : 'failed'
+  const task = {
+    messageId,
+    sessionId,
+    title: asText(entry.title),
+    workspaceTitle: asText(entry.workspaceTitle),
+    task: clipText(asText(entry.task), MAX_TASK_CHARS),
+    mode: asText(entry.mode),
+    dispatchedAt: Number.isFinite(entry.dispatchedAt) ? entry.dispatchedAt : 0,
+    status,
+    summary: clipText(asText(entry.summary), MAX_SUMMARY_CHARS),
+  }
+  if (Number.isFinite(entry.finishedAt)) task.finishedAt = entry.finishedAt
+  return task
+}
+
+/**
+ * @param {{
+ *   filePath: string,
+ *   now?: () => number,
+ *   logger?: (message: string) => void,
+ * }} options
+ */
+export function createBoard({ filePath, now = () => Date.now(), logger = () => {} }) {
+  if (typeof filePath !== 'string' || filePath === '') throw new Error('dsh-main-coordinator: createBoard 需要 filePath')
+
+  /** @type {Array<any>} */
+  let tasks = []
+
+  function load() {
+    let parsed
+    try {
+      if (!existsSync(filePath)) return
+      parsed = JSON.parse(readFileSync(filePath, 'utf8'))
+    } catch (error) {
+      logger(`dsh-main-coordinator: 读取派发看板失败（将从空看板开始）：${error instanceof Error ? error.message : String(error)}`)
+      return
+    }
+    const raw = Array.isArray(parsed?.tasks) ? parsed.tasks : []
+    tasks = raw.map(normalizeTask).filter((entry) => entry !== undefined)
+    // A running row cannot survive a host restart or plugin reload: the relay's
+    // pending map is in-memory, so no report will ever arrive for it. Mark it
+    // interrupted instead of leaving a forever-spinning row in the UI.
+    let changed = false
+    for (const task of tasks) {
+      if (task.status !== 'running') continue
+      task.status = 'failed'
+      task.finishedAt = now()
+      task.summary = task.summary !== '' ? task.summary : INTERRUPTED_SUMMARY
+      changed = true
+    }
+    if (changed) save()
+  }
+
+  function save() {
+    try {
+      mkdirSync(dirname(filePath), { recursive: true })
+      const temp = `${filePath}.${process.pid}.tmp`
+      writeFileSync(temp, `${JSON.stringify({ version: VERSION, tasks }, null, 2)}\n`, 'utf8')
+      renameSync(temp, filePath)
+    } catch (error) {
+      logger(`dsh-main-coordinator: 保存派发看板失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  function prune() {
+    const finished = tasks.filter((task) => task.status !== 'running').sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0))
+    if (finished.length <= MAX_FINISHED) return false
+    const keep = new Set(finished.slice(0, MAX_FINISHED).map((task) => task.messageId))
+    const before = tasks.length
+    tasks = tasks.filter((task) => task.status === 'running' || keep.has(task.messageId))
+    return tasks.length !== before
+  }
+
+  /**
+   * Remember a dispatched message. Called by the relay right before delivery;
+   * the row stays "running" until the relay settles it or the dispatch fails.
+   * @param {{ messageId: string, sessionId: string, title?: string, workspaceTitle?: string, task?: string, mode?: string, dispatchedAt?: number }} record
+   */
+  function open(record) {
+    if (record === null || typeof record !== 'object') return
+    if (typeof record.messageId !== 'string' || record.messageId === '') return
+    if (typeof record.sessionId !== 'string' || record.sessionId === '') return
+    if (tasks.some((task) => task.messageId === record.messageId)) return
+    tasks.push({
+      messageId: record.messageId,
+      sessionId: record.sessionId,
+      title: asText(record.title),
+      workspaceTitle: asText(record.workspaceTitle),
+      task: clipText(asText(record.task), MAX_TASK_CHARS),
+      mode: asText(record.mode),
+      dispatchedAt: Number.isFinite(record.dispatchedAt) ? record.dispatchedAt : now(),
+      status: 'running',
+      summary: '',
+    })
+    prune()
+    save()
+  }
+
+  /**
+   * Settle a running row once its dispatched turn ended.
+   * @param {string} messageId
+   * @param {'done' | 'failed'} status
+   * @param {string} summary
+   */
+  function settle(messageId, status, summary) {
+    const task = tasks.find((entry) => entry.messageId === messageId)
+    if (task === undefined || task.status !== 'running') return
+    task.status = status === 'done' ? 'done' : 'failed'
+    task.finishedAt = now()
+    task.summary = clipText(asText(summary), MAX_SUMMARY_CHARS)
+    prune()
+    save()
+  }
+
+  /**
+   * A dispatch failed before delivery: never show it as running.
+   * @param {string} messageId
+   */
+  function cancel(messageId) {
+    const index = tasks.findIndex((entry) => entry.messageId === messageId && entry.status === 'running')
+    if (index === -1) return
+    tasks.splice(index, 1)
+    save()
+  }
+
+  /**
+   * The session was disposed before its dispatched turn ended.
+   * @param {string} sessionId
+   * @param {string} summary
+   */
+  function failSession(sessionId, summary) {
+    let changed = false
+    for (const task of tasks) {
+      if (task.sessionId !== sessionId || task.status !== 'running') continue
+      task.status = 'failed'
+      task.finishedAt = now()
+      task.summary = clipText(summary, MAX_SUMMARY_CHARS)
+      changed = true
+    }
+    if (!changed) return
+    prune()
+    save()
+  }
+
+  /**
+   * A pending dispatch outlived its usefulness without ever being consumed.
+   * @param {string} messageId
+   */
+  function expire(messageId) {
+    settle(messageId, 'failed', EXPIRED_SUMMARY)
+  }
+
+  /** @returns {Array<any>} */
+  function list() {
+    return tasks.map((task) => ({ ...task }))
+  }
+
+  load()
+
+  return { open, settle, cancel, failSession, expire, list }
+}
+
+export { INTERRUPTED_SUMMARY, EXPIRED_SUMMARY }
