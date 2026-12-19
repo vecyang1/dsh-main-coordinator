@@ -82,6 +82,13 @@ test('the coordinator prompt names every tool and keeps its boundaries', () => {
   assert.match(COORDINATOR_PROMPT, /mc_layout/)
 })
 
+test('the coordinator prompt treats "d "-prefixed threads as done and ignores them', () => {
+  assert.match(COORDINATOR_PROMPT, /以 `d `（小写 d \+ 空格）开头/)
+  assert.match(COORDINATOR_PROMPT, /标记为完成/)
+  assert.match(COORDINATOR_PROMPT, /ignore/)
+  assert.match(COORDINATOR_PROMPT, /历史参考/)
+})
+
 test('tools fail with a readable error when host services are missing', async () => {
   const layout = buildTools().find((tool) => tool.name === 'mc_layout')
   await assert.rejects(() => layout.execute({}, {}), /workspaceRegistry/)

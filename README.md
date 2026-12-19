@@ -50,6 +50,8 @@ Open **《主协调 · Main Coordinator》** and talk to it as your planning des
 
 The coordinator will usually start with `mc_layout` to see the whole board, then `mc_list_threads` / `mc_search_threads` to locate targets, `mc_read_thread` to read context, `mc_send_message` or `mc_spawn_thread` to dispatch, and then **end its turn immediately**. Each worker's report arrives as a new message that wakes the coordinator again. There is deliberately no blocking wait tool: holding a turn while waiting on one thread would stall every other report and user message.
 
+**Done threads**: a thread whose title starts with `d ` (lowercase `d` + space, e.g. `d Switch Gemini Ultra account in OpenCode`) is marked by the user as done. The coordinator prompt tells it to ignore such threads in inventories, leftover lists and pending work — they are history only, until the user brings them up again.
+
 ## Tools
 
 Only the coordinator thread can see these. Tool descriptions and the coordinator prompt are currently written in Chinese.

@@ -50,6 +50,8 @@ dsh plugin --profile desktop add github:vecyang1/dsh-main-coordinator
 
 主协调通常会先用 `mc_layout` 看全局，再用 `mc_list_threads` / `mc_search_threads` 找目标、`mc_read_thread` 读上下文、`mc_send_message` 或 `mc_spawn_thread` 派发，然后**立即结束本回合**——各线程的【线程回报】会自动作为新消息唤醒它继续处理。插件不提供任何阻塞等待工具：不要在一个回合里干等其他线程，否则其他线程和新消息都会被卡住。
 
+**已完成线程**：标题以 `d `（小写 d + 空格，如《d Switch Gemini Ultra account in OpenCode》）开头的线程，是用户标记为已完成的。主协调提示会要求它在盘点、遗留项、待处理清单里一律 ignore 这类线程——只作历史参考，直到用户重新提起。
+
 ## 工具（只对主协调可见）
 
 | 工具 | 作用 |
