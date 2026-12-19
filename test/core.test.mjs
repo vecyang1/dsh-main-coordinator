@@ -182,16 +182,41 @@ test('apply bootstraps a pinned coordinator, injects prompt only there, and gate
     const denied = []
     for (const fn of h.listeners.get('agent/created') ?? []) fn({ agent: { id: 'other', ctx: { tools: { restrict(o) { denied.push(o) } } } } })
     assert.deepEqual(denied, [{ deny: TOOL_NAMES }])
-    const denied2 = []
-    for (const fn of h.listeners.get('agent/created') ?? []) fn({ agent: { id: ws.sessionId, ctx: { tools: { restrict(o) { denied2.push(o) } } } } })
-    assert.equal(denied2.length, 0)
 
-    // The error-triggering path falls back to per-name deny.
-    const fallback = []
-    for (const fn of h.listeners.get('agent/created') ?? []) {
-      fn({ agent: { id: 'other2', ctx: { tools: { restrict(o) { if (o.deny.length > 1) throw new Error('names unknown global tool'); fallback.push(o) } } } } })
+    // The coordinator is restricted to the mc_* tools only: it can read and
+    // dispatch, never execute work itself (no bash/file/web/subagent tools).
+    const allowed = []
+    const guards = []
+    const coordinatorAgent = { id: ws.sessionId, ctx: { tools: { restrict(o) { allowed.push(o) }, guard(g) { guards.push(g) } } } }
+    for (const fn of h.listeners.get('agent/created') ?? []) fn({ agent: coordinatorAgent })
+    // Repeated events for the same agent do not stack restrictions.
+    for (const fn of h.listeners.get('agent/created') ?? []) fn({ agent: coordinatorAgent })
+    assert.deepEqual(allowed, [{ allow: TOOL_NAMES }])
+    assert.equal(allowed[0].allow.includes('mc_send_message'), true)
+    assert.equal(denied.length, 1)
+    // The hard guard lets the mc_* tools through and denies everything else,
+    // including a tool another plugin included in the agent's own layer
+    // (the desktop program entry cua_run_code stays visible to tools.restrict).
+    assert.equal(guards.length, 1)
+    assert.equal(guards[0]({ name: 'mc_layout' }), undefined)
+    assert.equal(guards[0]({ name: 'mc_spawn_thread' }), undefined)
+    for (const blocked of ['bash', 'read', 'cua_run_code', 'run_code', 'subagent']) {
+      const verdict = guards[0]({ name: blocked })
+      assert.equal(typeof verdict?.reason, 'string')
+      assert.match(verdict.reason, /只调度、不执行/)
     }
-    assert.equal(fallback.length, TOOL_NAMES.length)
+    assert.equal(typeof guards[0]({}).reason, 'string')
+
+    // A failing restrict call never throws out of the gate.
+    assert.doesNotThrow(() => {
+      for (const fn of h.listeners.get('agent/created') ?? []) fn({ agent: { id: 'other2', ctx: { tools: { restrict() { throw new Error('boom') } } } } })
+    })
+    for (const fn of h.listeners.get('agent/created') ?? []) fn({ agent: { id: 'coord-fail', ctx: { tools: { restrict() { throw new Error('boom') } } } } })
+
+    // The prompt states the hard rule: dispatch only, never execute.
+    assert.match(COORDINATOR_PROMPT, /只调度，不执行/)
+    assert.match(COORDINATOR_PROMPT, /外包/)
+    assert.doesNotMatch(COORDINATOR_PROMPT, /常规文件\/命令工具完成/)
 
     const saved = JSON.parse(readFileSync(join(home, 'main-coordinator', 'state.json'), 'utf8'))
     assert.equal(saved.coordinatorId, ws.sessionId)
@@ -201,9 +226,20 @@ test('apply bootstraps a pinned coordinator, injects prompt only there, and gate
     const h2 = makeHarness()
     h2.registry.workspaces = h.registry.workspaces
     h2.controller.summaries = h.controller.summaries
+    const liveAllowed = []
+    const liveGuards = []
+    let resolvedId
+    h2.controller.resolveAgent = async (id) => {
+      resolvedId = id
+      return { agent: { id: ws.sessionId, ctx: { tools: { restrict(o) { liveAllowed.push(o) }, guard(g) { liveGuards.push(g) } } } } }
+    }
     apply(h2.ctx)
     await sleep(80)
     assert.equal(h2.controller.created.length, 0)
+    assert.equal(resolvedId, ws.sessionId)
+    assert.deepEqual(liveAllowed, [{ allow: TOOL_NAMES }])
+    assert.equal(liveGuards.length, 1)
+    assert.equal(typeof liveGuards[0]({ name: 'cua_run_code' })?.reason, 'string')
     assert.deepEqual(h2.registry.pinned, [ws.sessionId])
   } finally {
     if (prevHome === undefined) delete process.env.DSH_HOME

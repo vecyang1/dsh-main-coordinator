@@ -1,9 +1,10 @@
 /**
  * mc_* tools: the Main Coordinator's console over every workspace and thread.
  *
- * The host runs one Main Coordinator thread (pinned). It is also a normal
- * session: the host's own tools (file, bash, web, subagent ...) remain
- * available. These tools add cross-workspace thread awareness and dispatch.
+ * The host runs one Main Coordinator thread (pinned). It is a dispatcher, not
+ * a worker: the tool gate restricts it to these mc_* tools only (see
+ * index.js), so it can read threads and dispatch work but cannot touch files,
+ * run commands, use the web or spawn subagents itself.
  *
  * Every function here is lazy: services are looked up at call time through
  * ctx.get(...) so a missing optional plugin degrades to a readable error
@@ -731,7 +732,7 @@ export function createTools({ ctx, state, relay, logger = () => {} }) {
       })
       const callerId = typeof exec?.agent?.id === 'string' ? exec.agent.id : ''
       if (target.sessionId === callerId) {
-        throw new Error('mc_send_message: 不能向调用中的线程自身派发。要记下东西用你自己的待办或文件；要派人做别的任务，选另一个线程。')
+        throw new Error('mc_send_message: 不能向调用中的线程自身派发。要派人做别的事，选另一个线程。')
       }
       if (typeof state.coordinatorId === 'string' && target.sessionId === state.coordinatorId) {
         throw new Error('mc_send_message: 不能向主协调线程自身派发（那会形成自我唤醒循环）。')

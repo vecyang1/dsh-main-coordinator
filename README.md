@@ -7,7 +7,7 @@ A pinned lead-agent window for [DeepSeek Harness](https://github.com/deepseek-ai
 ## What you get
 
 - A dedicated workspace **主协调台** (`~/.dsh/main-coordinator/workspace`) and one pinned thread **《主协调 · Main Coordinator》** at the top of the sidebar. Workspace registration, pinning, title and archival all go through the host's own `workspaceRegistry` / `sessionController`, so it behaves like a thread pinned by hand.
-- A set of nine `mc_*` coordination tools that only the coordinator thread can see. Every other agent gets these tools denied through `agent.ctx.tools.restrict`; ordinary threads cannot call them or chain into each other.
+- A set of nine `mc_*` coordination tools that only the coordinator thread can see. **The coordinator is a dispatcher, never a worker**: it cannot run commands, read or edit files, search the web or drive the desktop — those execution tools are hidden from its view (`agent.ctx.tools.restrict({ allow })`) and any remaining one is refused by a hard guard (`agent.ctx.tools.guard`). Every other agent gets the nine `mc_*` tools denied, so ordinary threads can neither see them nor call them.
 - A coordinator-only system prompt (identity, tool map, working method, boundaries) injected only into that thread.
 - **Thread reports**: when a thread you dispatched to finishes its turn, the coordinator receives a compact `【线程回报】` message (outcome, summary, thread id, workspace) and wakes up to fold it into the plan. Reports are tied to the exact dispatched message, so an unrelated turn started by a human in that thread does not produce a false report.
 - **Self-healing state**: if the coordinator thread is archived or missing, the plugin creates a fresh one, names it `主协调 · Main Coordinator`, pins it and keeps going.
@@ -65,6 +65,8 @@ Only the coordinator thread can see these. Tool descriptions and the coordinator
 
 All arguments are validated against the host's supported JSON Schema subset (`type`, `properties`, `required`, `additionalProperties`, `enum`, `items`, `description`).
 
+**Dispatch boundary**: the coordinator thread has exactly these nine tools. `agent.ctx.tools.restrict({ allow: TOOL_NAMES })` removes bash, file, web, subagent and other execution tools from its view. DSH's CUA provider includes a `cua_run_code` program entry in each agent's own tool layer (and `tools.restrict` by design never masks a scope's own inclusions), so the plugin drops that inclusion on the coordinator and adds a name-whitelist `agent.ctx.tools.guard` that refuses every call outside `mc_*` with a hint to dispatch it to a worker thread. Investigation, debugging, fixes, report files and tests are always handed off through `mc_spawn_thread` / `mc_send_message`; the coordinator only reads threads and reports (`mc_read_thread` / `mc_search_threads` / `mc_thread_status`) and folds them into an answer.
+
 ## How reports work
 
 1. Before delivering a message, `mc_send_message` / `mc_spawn_thread` registers the message id with the relay for the target session (`relay.track(sessionId, { messageId })`).
@@ -104,6 +106,7 @@ All arguments are validated against the host's supported JSON Schema subset (`ty
 - **Chinese-first UI text**: tool descriptions, tool output and the coordinator prompt are in Chinese; the coordinator replies in the language you write in.
 - **Search depends on the index**: with the session-query index disabled (for example `openAt: "never"`), `mc_search_threads` scans the most recently updated 24 threads (40 when a workspace is specified) within a ~9 second budget; older threads are only reachable by title match.
 - **Text only**: `mc_read_thread` returns user/assistant text and tool-call counts — not tool arguments/results, images or attachments.
+- **Guard relies on host APIs**: `agent.ctx.tools.restrict` and `agent.ctx.tools.guard` are public host APIs; dropping the CUA provider's `cua_run_code` inclusion from the agent's own tool layer relies on the current DSH tools-layer internals. If a future DSH change makes that cleanup unavailable, the hard guard still refuses every non-`mc_*` call (the tool may reappear in the list but stays uncallable).
 - **One coordinator per profile**, stored under `~/.dsh/main-coordinator`.
 - **No visual sidebar badge**: the plugin adds no UI of its own; the pinned thread and workspace are created by the host. If a sidebar plugin hides or reorders pinned threads, the coordinator may only be visible in the workspace list.
 

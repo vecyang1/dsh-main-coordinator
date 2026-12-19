@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-19
+
+### Fixed
+
+- The coordinator is now strictly a dispatcher: it dispatches, reads threads and reports, and summarizes — it no longer does the work itself. The coordinator prompt forbids running commands, editing files, searching the web or investigating on its own; even diagnosis and investigation must be delegated to a worker thread.
+- Coordinator tool gate: execution tools are hidden through `agent.ctx.tools.restrict({ allow: mc_* })`; the per-agent CUA program entry `cua_run_code`, which lives in the agent's own tool layer and is exempt from `restrict`, is removed from the coordinator, and a name-whitelist `agent.ctx.tools.guard` refuses every call outside the nine `mc_*` tools.
+- The persisted coordinator id is loaded before any agent is created, and the running coordinator is resolved (`controller.resolveAgent`) on bootstrap and reload, so an already-live coordinator is re-restricted instead of staying wide open.
+
+### Changed
+
+- `mc_send_message` self-dispatch hint clarified; prompt boundary rewritten; tests cover the hard guard and re-restriction on reload.
+
 ## [0.1.0] - 2026-12-19
 
 First public release.

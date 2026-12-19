@@ -7,7 +7,7 @@ English: [README.md](README.md)
 ## 它带来什么
 
 - 一个独立工作区 **主协调台**（`~/.dsh/main-coordinator/workspace`），以及侧边栏顶部固定的一条置顶线程 **《主协调 · Main Coordinator》**。工作区注册、置顶、标题、归档都走宿主自己的 `workspaceRegistry` / `sessionController`，与手动置顶的线程一致。
-- 一组 9 个 `mc_*` 调度工具，只对主协调线程可见。其他 agent 通过 `agent.ctx.tools.restrict` 被 deny 掉这些工具，普通线程既看不到、也调不到。
+- 一组 9 个 `mc_*` 调度工具，只对主协调线程可见。**主协调是纯调度员**：它不能执行命令、读写文件、联网或操作桌面——这些执行类工具对它要么被隐藏（`agent.ctx.tools.restrict({ allow })`），要么被硬守卫拦下（`agent.ctx.tools.guard`）；其他 agent 则被 deny 掉这 9 个 `mc_*` 工具，普通线程既看不到、也调不到。
 - 只注入主协调线程的系统提示（身份、工具表、工作方式、边界）。
 - **线程回报**：派发出去的目标线程跑完一个回合后，主协调会收到一条紧凑的 `【线程回报】`（结局、摘要、线程 id、工作区）并醒来处理。回报绑定到具体的派发消息 id——人类在该线程里发起的无关回合不会触发误报。
 - **自愈状态**：协调线程被归档或不存在时，插件会新建一个，改名 `主协调 · Main Coordinator` 并置顶，然后继续工作。
@@ -63,6 +63,8 @@ dsh plugin --profile desktop add github:vecyang1/dsh-main-coordinator
 
 所有参数都通过宿主支持的 JSON Schema 子集校验（`type`、`properties`、`required`、`additionalProperties`、`enum`、`items`、`description`）。
 
+**调度边界**：主协调线程只有这 9 个工具。`agent.ctx.tools.restrict({ allow: TOOL_NAMES })` 把 bash、文件、联网、子代理等执行工具从它的视图里移除；DSH 的 CUA provider 会为每个 agent 在自身工具层 include 一个 `cua_run_code`（`tools.restrict` 按设计不遮盖本 scope 自己的 include），插件会在协调线程上移除这个 include，并再加一层按名白名单的 `agent.ctx.tools.guard`——任何不是 `mc_*` 的调用都会被拒绝并提示「请派给工作线程」。调查、排障、修复、写报告、跑测试一律经 `mc_spawn_thread` / `mc_send_message` 外包；主协调只读线程与回报（`mc_read_thread` / `mc_search_threads` / `mc_thread_status`）并汇总答复。
+
 ## 回报机制（relay）
 
 1. `mc_send_message` / `mc_spawn_thread` 投递前先 `relay.track(sessionId, { messageId })`。
@@ -102,6 +104,7 @@ dsh plugin --profile desktop add github:vecyang1/dsh-main-coordinator
 - **中文优先的提示与工具文案**：工具描述、工具输出与系统提示目前是中文；主协调会用你使用的语言回复。
 - **搜索依赖索引**：当 session-query 索引被关闭（例如 `openAt: "never"`），`mc_search_threads` 的内容搜索只扫最近更新的 24 个线程（限定工作区时 40 个）、约 9 秒预算；更早的线程只能靠标题匹配。
 - **纯文本**：`mc_read_thread` 返回用户/助手文本与工具调用计数，不含工具参数/结果、图片或附件。
+- **守卫依赖宿主 API**：`agent.ctx.tools.restrict` 与 `agent.ctx.tools.guard` 是宿主公开 API；移除 CUA 在自身工具层的 `cua_run_code` include 依赖当前 DSH 的 tools 层内部结构，若未来 DSH 改动导致该清理失效，硬守卫仍会拒绝任何非 `mc_*` 调用（工具可能重新出现在列表里，但调不动）。
 - **每个 profile 一个协调线程**，状态在 `~/.dsh/main-coordinator`。
 - **没有自己的侧边栏 UI**：置顶线程与工作区由宿主创建；如果某个侧边栏插件隐藏或重排了置顶线程，协调线程可能只在工作区列表里可见。
 

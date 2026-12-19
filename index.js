@@ -11,7 +11,9 @@
  *  - inject a runtime system-prompt context only into the coordinator session
  *  - create the coordinator session once in a dedicated workspace and pin it
  *  - relay turn lifecycles to the coordinator (src/host/relay.js)
- *  - keep mc_* tools on the coordinator only (other agents are denied them)
+ *  - tool gate: the coordinator is restricted to the mc_* tools (it can only
+ *    read and dispatch, never execute work itself); every other agent is
+ *    denied the mc_* tools
  */
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -87,6 +89,17 @@ export function apply(ctx) {
     }
   }
 
+  // Publish the persisted coordinator identity before any agent can be created:
+  // gateAgent() must be able to recognise a resumed coordinator (restrict it to
+  // mc_*) and gate every other agent from the very first agent/created event.
+  // ensureCoordinator() re-validates this identity moments later.
+  {
+    const persisted = readPersistedState()
+    if (typeof persisted.coordinatorId === 'string' && persisted.coordinatorId !== '') {
+      state.coordinatorId = persisted.coordinatorId
+    }
+  }
+
   /** @param {any} ws */
   function wsIdOf(ws) {
     return typeof ws?.id === 'string' ? ws.id : String(ws?.id ?? '')
@@ -148,6 +161,7 @@ export function apply(ctx) {
         logger(`dsh-main-coordinator: 置顶主协调线程失败（继续）：${error instanceof Error ? error.message : String(error)}`)
       }
       persistState()
+      await restrictResolvedCoordinator(controller, coordinatorId)
       logger(`dsh-main-coordinator: 复用主协调线程 ${coordinatorId}（${workspace?.title ?? '未分组'}）`)
       return true
     }
@@ -233,37 +247,136 @@ export function apply(ctx) {
   }, 'dsh-main-coordinator: 线程回报订阅')
 
   // ------------------------------------------------------------------
-  // Tool gate: keep the mc_* tools on the coordinator only
+  // Tool gate: the coordinator may only use the mc_* scheduling tools; every
+  // other agent is denied them.
   // ------------------------------------------------------------------
+  /** Coordinator agents already narrowed to the mc_* tools (restriction + guard per agent). */
+  const coordinatorRestricted = new WeakSet()
+
+  /**
+   * Remove a program tool another plugin included in an agent's own tool layer.
+   * `cua_run_code` is installed per Agent by the CUA provider through
+   * `agent.ctx.tools.include(...)`, and `tools.restrict()` deliberately never
+   * masks a scope's own inclusions — so the allow-list alone leaves it visible
+   * and callable. Dropping that inclusion hides it from the model's tool list.
+   * If the cleanup is unavailable (a future DSH internal change), the guard
+   * below still refuses every non-mc_* call, so the boundary holds.
+   * @param {any} tools
+   * @param {any} agent
+   */
+  function hideProgramInclude(tools, agent) {
+    try {
+      const includes = tools?.layers?.peek?.(agent)?.includes
+      const data = includes?.data
+      if (!(data instanceof Map)) return
+      let removed = 0
+      for (const [key, source] of [...data]) {
+        let names = []
+        try {
+          names = [...source.getAll()].map((definition) => definition?.name)
+        } catch {
+          continue
+        }
+        if (!names.includes('cua_run_code')) continue
+        data.delete(key)
+        removed += 1
+      }
+      if (removed > 0) tools.notifyChange?.()
+    } catch {
+      // Non-fatal: the guard still blocks every non-mc_* call.
+    }
+  }
+
+  /**
+   * Restrict a coordinator agent to the mc_* tools. The host removes bash,
+   * file, web, subagent and every other execution tool from its view, so the
+   * coordinator can only read threads and dispatch work. A hard guard denies
+   * any call outside that list even when a tool (such as the desktop program
+   * entry `cua_run_code`) stays in the agent's own tool layer.
+   * @param {any} agent
+   * @param {number} [attempt]
+   */
+  function restrictCoordinator(agent, attempt = 0) {
+    const tools = agent?.ctx?.tools
+    if (agent === undefined || agent === null || typeof tools?.restrict !== 'function') return
+    if (coordinatorRestricted.has(agent)) return
+    try {
+      tools.restrict({ allow: TOOL_NAMES })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (attempt < 4) {
+        // A tool may still be registering right after plugin (re)load; retry
+        // shortly, and only report when the restriction really cannot apply.
+        const timer = setTimeout(() => {
+          try {
+            restrictCoordinator(agent, attempt + 1)
+          } catch {
+            // never let a retry break the host
+          }
+        }, 400 * (attempt + 1))
+        timer.unref?.()
+      } else {
+        logger(`dsh-main-coordinator: 收紧主协调线程工具失败（它可能仍能看到执行类工具，请重载插件）：${message}`)
+      }
+      return
+    }
+    try {
+      if (typeof tools.guard === 'function') {
+        tools.guard((exec) => {
+          const name = exec?.name
+          if (typeof name === 'string' && TOOL_NAMES.includes(name)) return undefined
+          return {
+            reason: `主协调线程只调度、不执行：工具 ${String(name ?? '(unknown)')} 已被门禁拒绝。请用 mc_spawn_thread 或 mc_send_message 把它派给一个工作线程。`,
+          }
+        })
+      }
+    } catch (error) {
+      logger(`dsh-main-coordinator: 安装主协调线程工具守卫失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+    hideProgramInclude(tools, agent)
+    coordinatorRestricted.add(agent)
+    logger(`dsh-main-coordinator: 已将主协调线程 ${typeof agent.id === 'string' ? agent.id : ''} 的工具收紧为仅 ${TOOL_NAMES.length} 个 mc_* 调度工具（并拒绝其它工具调用）`)
+  }
+
+  /**
+   * Restrict an already-live (or resumable) coordinator after plugin reload.
+   * @param {any} controller
+   * @param {string} coordinatorId
+   */
+  async function restrictResolvedCoordinator(controller, coordinatorId) {
+    if (typeof controller?.resolveAgent !== 'function') return
+    try {
+      const resolved = await controller.resolveAgent(coordinatorId)
+      if (resolved?.error !== undefined) {
+        logger(`dsh-main-coordinator: 主协调线程暂未就绪（${String(resolved.error?.code ?? 'unknown')}）；它下次创建时会收紧工具`)
+        return
+      }
+      const agent = resolved?.agent ?? (typeof resolved?.followup === 'function' ? resolved : undefined)
+      if (agent === undefined) return
+      restrictCoordinator(agent)
+    } catch (error) {
+      logger(`dsh-main-coordinator: 收紧已存在主协调线程的工具失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
   /**
    * @param {any} agent
    */
   function gateAgent(agent) {
-    // Before bootstrap resolves we cannot tell who the coordinator is; leave
-    // tools visible rather than risk hiding them from the coordinator itself.
-    if (state.coordinatorId === undefined) return
     const id = typeof agent?.id === 'string' ? agent.id : agent?.session?.id
-    if (typeof id !== 'string' || id === state.coordinatorId) return
+    if (typeof id === 'string' && id !== '' && id === state.coordinatorId) {
+      restrictCoordinator(agent)
+      return
+    }
+    // Every other agent (and any agent created before the coordinator exists)
+    // must never see the mc_* tools.
     const restrict = agent?.ctx?.tools?.restrict
     if (typeof restrict !== 'function') return
     try {
       restrict.call(agent.ctx.tools, { deny: TOOL_NAMES })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      if (!message.includes('names unknown global tool')) {
-        logger(`dsh-main-coordinator: 裁剪非协调线程的 mc_* 工具失败：${message}`)
-        return
-      }
-      for (const toolName of TOOL_NAMES) {
-        try {
-          restrict.call(agent.ctx.tools, { deny: [toolName] })
-        } catch (inner) {
-          const innerMessage = inner instanceof Error ? inner.message : String(inner)
-          if (!innerMessage.includes('names unknown global tool')) {
-            logger(`dsh-main-coordinator: 裁剪工具 ${toolName} 失败：${innerMessage}`)
-          }
-        }
-      }
+      logger(`dsh-main-coordinator: 裁剪非协调线程的 mc_* 工具失败：${message}`)
     }
   }
   ctx.on('agent/created', ({ agent }) => {
