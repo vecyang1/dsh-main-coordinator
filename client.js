@@ -260,29 +260,16 @@ window.__ModuleLoader__.load({
   gap: 10px;
   min-height: 24px;
 }
-.dsh-mc-chips {
+.dsh-mc-sidesection {
   display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
+  flex-direction: column;
 }
-.dsh-mc-chip {
-  appearance: none;
-  border: 1px solid var(--dsw-alias-border-l3, rgba(127, 127, 127, 0.22));
-  background: transparent;
-  color: var(--dsw-alias-label-secondary, inherit);
-  border-radius: 999px;
-  padding: 2px 10px;
-  font: inherit;
+.dsh-mc-side .dsh-mc-sidesectionbtn {
+  width: 100%;
+  margin: 0 0 2px;
+  padding: 3px 4px;
   font-size: 12px;
-  line-height: 20px;
-  cursor: pointer;
-  white-space: nowrap;
-}
-.dsh-mc-chip.active {
-  color: var(--dsw-alias-label-primary, inherit);
-  border-color: var(--dsw-alias-state-business-primary, #4c8dff);
-  background: var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, 0.12));
+  line-height: 22px;
 }
 .dsh-mc-row {
   display: flex;
@@ -679,17 +666,20 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * The optional right-sidebar board: one filterable, paged list. It does not
-     * depend on the current session being the coordinator and never touches the
-     * existing right-sidebar tabs (it registers a new tab type instead).
+     * The optional right-sidebar board: all three groups stacked in one
+     * scrollable panel, so there are no filter tabs to hunt through. Every
+     * group can be collapsed; its count stays visible in the group header.
+     * It does not depend on the current session being the coordinator and
+     * never touches the existing right-sidebar tabs (it registers a new tab
+     * type instead).
      */
     function SidebarBoard(props) {
       const { t: translateFn, openSession } = props
 
       const t = useCallback((key, params) => translate(translateFn, key, params), [translateFn])
       const feed = useBoardFeed(props, { mode: 'sidebar' })
-      const [tab, setTab] = useState('')
-      const [limit, setLimit] = useState(20)
+      const [limits, setLimits] = useState(() => ({ running: 20, finished: 20, idle: 20 }))
+      const [openSections, setOpenSections] = useState(() => ({ running: true, finished: true, idle: true }))
 
       const data = feed.data
       const tasks = data !== null && Array.isArray(data.tasks) ? data.tasks : []
@@ -699,11 +689,6 @@ window.__ModuleLoader__.load({
       const doneRows = rows.filter((row) => row.state === 'done').sort(byNewest)
       const idleRows = rows.filter((row) => row.state === 'idle').sort(byNewest)
       const failedCount = doneRows.filter((row) => row.failed === true).length
-      const activeTab = tab !== '' ? tab : (runningRows.length > 0 ? 'running' : 'finished')
-      const lists = { running: runningRows, finished: doneRows, idle: idleRows }
-      const list = lists[activeTab] ?? []
-      const shown = list.slice(0, limit)
-      const rest = list.length - shown.length
       const now = Date.now()
 
       if (!feed.active || data === null) {
@@ -716,11 +701,30 @@ window.__ModuleLoader__.load({
         )
       }
 
-      const chips = [
-        ['running', 'run', t('board.section.running'), runningRows.length],
-        ['finished', failedCount > 0 ? 'bad' : 'ok', t('board.section.finished'), doneRows.length],
-        ['idle', '', t('board.section.idle'), idleRows.length],
-      ]
+      const section = (key, dotClass, label, list, extra) => {
+        const open = openSections[key] !== false
+        const shown = open ? list.slice(0, limits[key]) : []
+        const rest = list.length - shown.length
+        return h('div', { key, className: 'dsh-mc-sidesection' },
+          h('button', {
+            type: 'button',
+            className: 'dsh-mc-sectionbtn dsh-mc-sidesectionbtn',
+            'aria-expanded': open ? 'true' : 'false',
+            onClick: () => setOpenSections((state) => ({ ...state, [key]: state[key] === false })),
+          },
+            h('span', { className: 'dsh-mc-caret', 'aria-hidden': true }, open ? '▾' : '▸'),
+            h('span', { className: `dsh-mc-dot ${dotClass}`, 'aria-hidden': true }),
+            `${label} ${list.length}`,
+            extra ?? '',
+          ),
+          open
+            ? h('div', { className: 'dsh-mc-rows', role: 'list' }, shown.map((row) => renderThreadRow(t, row, feed.snapshot.byId, now, openSession)))
+            : null,
+          open && rest > 0
+            ? h('button', { type: 'button', className: 'dsh-mc-more', onClick: () => setLimits((state) => ({ ...state, [key]: (state[key] ?? 0) + 20 })) }, t('board.showMore', { n: rest }))
+            : null,
+        )
+      }
 
       return h('div', { className: 'dsh-mc-side' },
         h('style', { key: 'dsh-mc-style' }, STYLES),
@@ -729,26 +733,13 @@ window.__ModuleLoader__.load({
           h('span', { className: 'dsh-mc-spacer' }),
           feed.refreshFailed ? h('span', { className: 'dsh-mc-stale' }, t('board.stale')) : null,
         ),
-        h('div', { className: 'dsh-mc-chips' },
-          chips.map(([key, dotClass, label, n]) => h('button', {
-            key,
-            type: 'button',
-            className: `dsh-mc-chip${activeTab === key ? ' active' : ''}`,
-            'aria-pressed': activeTab === key ? 'true' : 'false',
-            onClick: () => { setTab(key); setLimit(20) },
-          },
-            h('span', { className: `dsh-mc-dot ${dotClass}`, 'aria-hidden': true }),
-            ` ${label} ${n}`,
-          )),
-        ),
-        list.length === 0
-          ? h('div', { className: 'dsh-mc-empty' }, t(activeTab === 'running'
-            ? 'board.empty.running'
-            : activeTab === 'finished' ? 'board.empty.finished' : 'board.empty.idle'))
-          : h('div', { className: 'dsh-mc-rows', role: 'list' }, shown.map((row) => renderThreadRow(t, row, feed.snapshot.byId, now, openSession))),
-        rest > 0
-          ? h('button', { type: 'button', className: 'dsh-mc-more', onClick: () => setLimit((value) => value + 20) }, t('board.showMore', { n: rest }))
+        rows.length === 0
+          ? h('div', { className: 'dsh-mc-empty' }, t('board.empty'))
           : null,
+        section('running', 'run', t('board.section.running'), runningRows),
+        section('finished', failedCount > 0 ? 'bad' : 'ok', t('board.section.finished'), doneRows,
+          failedCount > 0 ? ` · ${failedCount} ${taskFailedLabel(t)}` : ''),
+        section('idle', '', t('board.section.idle'), idleRows),
       )
     }
 

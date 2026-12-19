@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-20
+
+### Changed
+
+- **Sidebar board: one stacked panel instead of filter chips.** Referencing Claude's coordinator list, the right-sidebar board now shows 进行中 / 已完成 / 空闲 as three collapsible groups stacked in the same scrollable panel (all expanded by default, counts on each header, 20 rows per group + 显示更多). No chips/tabs to click to find a thread; collapse a group only if you want to. The dock strip is unchanged (still collapsed by default).
+
 ## [0.3.0] - 2026-12-20
 
 ### Added

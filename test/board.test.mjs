@@ -379,5 +379,10 @@ test('client module registers the dock strip, default-collapsed, plus an optiona
   // Expanded body is height-capped and scrolls instead of pushing the header out.
   assert.ok(clientSource.includes('max-height: min(40vh, 360px);'))
   assert.ok(clientSource.includes("t('board.showMore'"))
+  // The sidebar board stacks all three groups in one panel: no filter chips,
+  // collapsible group headers with counts instead.
+  assert.equal(clientSource.includes('dsh-mc-chips'), false)
+  assert.ok(clientSource.includes('dsh-mc-sidesectionbtn'))
+  assert.ok(clientSource.includes("section('running', 'run', t('board.section.running'), runningRows)"))
   delete globalThis.window
 })
