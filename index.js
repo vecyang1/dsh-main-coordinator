@@ -9,7 +9,8 @@
  * Wiring summary
  *  - register 8 mc_* tools (src/host/tools.js) on the global tool registry
  *  - inject a runtime system-prompt context only into the coordinator session
- *  - create the coordinator session once in a dedicated workspace and pin it
+ *  - create the coordinator session once (cwd = ~/.dsh/main-coordinator/workspace,
+ *    NOT a workspace) and pin it; worker threads never live in that directory
  *  - relay turn lifecycles to the coordinator (src/host/relay.js)
  *  - tool gate: the coordinator is restricted to the mc_* tools (it can only
  *    read and dispatch, never execute work itself); every other agent is
@@ -18,7 +19,7 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { createRelay } from './src/host/relay.js'
 import { createTools, TOOL_NAMES } from './src/host/tools.js'
 import { COORDINATOR_PROMPT } from './src/host/prompt.js'
@@ -105,20 +106,56 @@ export function apply(ctx) {
     return typeof ws?.id === 'string' ? ws.id : String(ws?.id ?? '')
   }
 
+  /** @param {any} ws */
+  function isCoordinatorDir(ws) {
+    if (typeof ws?.path !== 'string' || ws.path === '') return false
+    return resolve(ws.path) === resolve(workspaceDir)
+  }
+
   /**
-   * Find or create the dedicated workspace + coordinator session, pin it, and
-   * publish the identity into `state`.
+   * Drop the legacy "主协调台" workspace registration if it exists.
+   *
+   * The coordinator thread must be the ONLY thread in its own home: while the
+   * directory was registered as a DSH workspace, the sidebar offered "+" there
+   * and any new thread created through it became an ordinary (non-coordinator)
+   * thread sitting inside the coordinator's workspace. Removing the
+   * registration keeps the directory and every session log (the sessions move
+   * to 未分组 — the coordinator is pinned there at the top) while the UI no
+   * longer offers a way to create a second thread in that workspace.
+   */
+  async function removeLegacyWorkspace(registry) {
+    const workspaces = registry.list() ?? []
+    const legacy = workspaces.find((w) => isCoordinatorDir(w))
+    if (legacy === undefined) return
+    try {
+      if (typeof registry.delete === 'function') {
+        await registry.delete(wsIdOf(legacy))
+        logger(`dsh-main-coordinator: 已移除旧工作区登记「${WORKSPACE_TITLE}」（保留目录与会话日志；主协调线程现在置顶于“未分组”）`)
+      }
+    } catch (error) {
+      logger(`dsh-main-coordinator: 移除旧工作区登记失败（继续）：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  /**
+   * Find or create the coordinator session, pin it, and publish the identity
+   * into `state`.
+   *
+   * The coordinator lives OUTSIDE the workspace list: its cwd is
+   * ~/.dsh/main-coordinator/workspace but that directory is never registered
+   * as a DSH workspace, so the only way to talk to it is the pinned thread
+   * itself and nobody can create worker threads "in the coordinator's
+   * workspace". Work is dispatched to real workspaces / threads instead.
    */
   async function ensureCoordinator() {
     const registry = ctx.get('workspaceRegistry')
     const controller = ctx.get('sessionController')
     if (registry === undefined || controller === undefined) return false
 
+    await removeLegacyWorkspace(registry)
+
     const persisted = readPersistedState()
-    let workspaces = registry.list() ?? []
-    /** @type {any} */
-    let workspace = workspaces.find((w) => persisted.workspaceId !== undefined && wsIdOf(w) === persisted.workspaceId)
-      ?? workspaces.find((w) => w.title === WORKSPACE_TITLE)
+    const workspaces = registry.list() ?? []
 
     const listed = await controller.list({})
     const summaries = Array.isArray(listed) ? listed : Array.isArray(listed?.items) ? listed.items : []
@@ -135,7 +172,7 @@ export function apply(ctx) {
     }
     if (coordinatorId === '') {
       const query = ctx.get('sessionQuery')
-      const pool = workspaces.flatMap((w) => (w.sessionIds ?? []).filter((id) => !archived.has(id) && known.has(id)))
+      const pool = [...known].filter((id) => !archived.has(id))
       for (const id of pool) {
         try {
           const title = await query?.readTitle?.(id)
@@ -150,11 +187,11 @@ export function apply(ctx) {
     }
 
     if (coordinatorId !== '') {
-      // Reuse it: make sure it lives in a workspace and stays pinned.
+      // Reuse it: it stays pinned; an explicit workspaceId is kept only when it
+      // names a real (non-legacy) workspace that currently holds the thread.
       const owner = workspaces.find((w) => (w.sessionIds ?? []).includes(coordinatorId))
-      if (owner !== undefined) workspace = owner
       state.coordinatorId = coordinatorId
-      state.workspaceId = workspace === undefined ? undefined : wsIdOf(workspace)
+      state.workspaceId = owner === undefined || isCoordinatorDir(owner) ? undefined : wsIdOf(owner)
       try {
         await registry.pinSession(coordinatorId)
       } catch (error) {
@@ -162,31 +199,18 @@ export function apply(ctx) {
       }
       persistState()
       await restrictResolvedCoordinator(controller, coordinatorId)
-      logger(`dsh-main-coordinator: 复用主协调线程 ${coordinatorId}（${workspace?.title ?? '未分组'}）`)
+      logger(`dsh-main-coordinator: 复用主协调线程 ${coordinatorId}（${owner?.title ?? '未分组'}）`)
       return true
-    }
-
-    // Create the dedicated workspace if needed.
-    if (workspace === undefined) {
-      mkdirSync(dirname(workspaceDir), { recursive: true })
-      mkdirSync(workspaceDir, { recursive: true })
-      try {
-        workspace = await registry.create(workspaceDir, WORKSPACE_TITLE)
-      } catch (error) {
-        workspaces = registry.list() ?? []
-        workspace = workspaces.find((w) => w.path === workspaceDir) ?? workspaces.find((w) => w.title === WORKSPACE_TITLE)
-        if (workspace === undefined) throw error
-      }
-      logger(`dsh-main-coordinator: 已创建工作区「${WORKSPACE_TITLE}」：${workspaceDir}`)
     }
 
     // Create the coordinator session. Publish its id first so the tool gate
     // recognises it as the coordinator while its first agent/created fires.
+    mkdirSync(workspaceDir, { recursive: true })
     const sessionId = `session-${randomUUID()}`
     state.coordinatorId = sessionId
-    state.workspaceId = wsIdOf(workspace)
+    state.workspaceId = undefined
     try {
-      const created = await controller.create({ workspaceId: wsIdOf(workspace), sessionId })
+      const created = await controller.create({ cwd: workspaceDir, sessionId })
       const finalId = typeof created?.sessionId === 'string' ? created.sessionId : sessionId
       if (finalId !== sessionId) {
         state.coordinatorId = finalId
@@ -220,7 +244,7 @@ export function apply(ctx) {
     getCoordinatorId: () => state.coordinatorId,
     logger,
   })
-  const tools = createTools({ ctx, state, relay, logger })
+  const tools = createTools({ ctx, state, relay, logger, coordinatorDir: workspaceDir })
   for (const tool of tools) ctx.tools.register(tool)
 
   // ------------------------------------------------------------------

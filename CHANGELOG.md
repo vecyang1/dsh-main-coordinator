@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-19
+
+### Fixed
+
+- **No second thread can be created in the coordinator's space.** The coordinator's home (`~/.dsh/main-coordinator/workspace`) is no longer registered as a DSH workspace. Previously the sidebar showed “+” on that workspace, so a thread created there became an ordinary, non-coordinator thread sitting inside 主协调台. The coordinator thread is now created with `cwd` only (`sessionController.create({ cwd, sessionId })`) and stays the single pinned lead thread under “未分组”.
+- **Upgrade cleanup**: an existing legacy `主协调台` workspace registration is removed on load via `workspaceRegistry.delete` (its directory and every session log are kept; its threads move to “未分组”). `state.workspaceId` is kept only for compatibility and is now always `undefined`.
+- **`mc_spawn_thread` never targets the coordinator directory.** With `workspace` omitted it picks the most recently updated real workspace (and says which one); an explicit reference to the coordinator directory or a “主协调台” workspace is refused with a clear error. Coordinator prompt updated accordingly (it has no workspace of its own).
+
+### Tests
+
+- 9 tests pass: added coverage for legacy workspace removal, cwd-only coordinator creation, default workspace selection, and the coordinator-workspace refusal.
+
 ## [0.1.1] - 2026-12-19
 
 ### Fixed

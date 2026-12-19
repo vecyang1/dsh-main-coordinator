@@ -10,6 +10,7 @@
  * ctx.get(...) so a missing optional plugin degrades to a readable error
  * instead of crashing the host at load time.
  */
+import { resolve } from 'node:path'
 import { buildThreadDigest, clampInt, describeReasonDetail, foldTurns, statusLabel } from './transcript.js'
 import { clip, createUserMessage, formatStamp, oneLine, relTime } from './message.js'
 
@@ -179,7 +180,24 @@ function truncateTail(text, max = 400) {
 /**
  * @param {{ctx: any, state: {coordinatorId?: string}, relay: any, logger?: (message: string) => void}} deps
  */
-export function createTools({ ctx, state, relay, logger = () => {} }) {
+export function createTools({ ctx, state, relay, logger = () => {}, coordinatorDir = '' }) {
+  /**
+   * The coordinator's private home directory is NOT a workspace: worker
+   * threads must never be created inside it (see index.js).
+   * @param {any} ws
+   */
+  function isCoordinatorWorkspace(ws) {
+    if (ws === undefined || ws === null) return false
+    if (typeof coordinatorDir === 'string' && coordinatorDir !== '' && typeof ws.path === 'string' && ws.path !== '') {
+      try {
+        if (resolve(ws.path) === resolve(coordinatorDir)) return true
+      } catch {
+        // fall through to the title check
+      }
+    }
+    return normalizeText(ws.title) === normalizeText('主协调台')
+  }
+
   /**
    * @returns {{registry: any, controller: any, query: any}}
    */
@@ -782,11 +800,11 @@ export function createTools({ ctx, state, relay, logger = () => {} }) {
   // ------------------------------------------------------------------
   const spawnThreadTool = {
     name: 'mc_spawn_thread',
-    description: '在指定工作区新建一个线程并立即向它派发首条任务（本轮结束后自动收到【线程回报】）。用于没有现成合适线程、或需要并行开新战线时。workspace 用名称/路径/id 指定；省略时在你的“主协调台”工作区新建。可选 title 设置初始标题（不写则宿主按首条消息自动命名）。',
+    description: '在指定工作区新建一个线程并立即向它派发首条任务（本轮结束后自动收到【线程回报】）。用于没有现成合适线程、或需要并行开新战线时。workspace 用名称/路径/id 指定；省略时自动落到最近更新的真实工作区（绝不会建在主协调目录里；主协调线程是唯一的，没有“主协调台工作区”）。可选 title 设置初始标题（不写则宿主按首条消息自动命名）。',
     parameters: {
       type: 'object',
       properties: {
-        workspace: { type: 'string', description: '可选：工作区（名称、路径或 id）。省略时在“主协调台”工作区新建。' },
+        workspace: { type: 'string', description: '可选：目标工作区（名称、路径或 id）。省略时自动选择最近更新的真实工作区；选不到时会报错，需要用 mc_list_workspaces 查看后指定。' },
         title: { type: 'string', description: '可选：新线程标题（最长 80 字符）。省略时由宿主根据首条消息自动命名。' },
         message: { type: 'string', description: '首条任务消息。自包含：目标线程看不到你与用户的对话，写清目标、背景、验收标准、边界与要回报什么。' },
       },
@@ -804,14 +822,18 @@ export function createTools({ ctx, state, relay, logger = () => {} }) {
       if (title.length > 80) throw new Error('mc_spawn_thread: title 最长 80 字符')
       const { registry, controller } = requireServices()
       const workspaces = registry.list() ?? []
+      const usable = workspaces.filter((w) => !isCoordinatorWorkspace(w))
       let ws
       if (typeof args?.workspace === 'string' && args.workspace.trim() !== '') {
         ws = resolveWorkspace(workspaces, args.workspace)
+        if (isCoordinatorWorkspace(ws)) {
+          throw new Error('mc_spawn_thread: 主协调台只属于主协调线程，不能在其中新建线程；请用 mc_list_workspaces 查一个真实工作区并用 workspace 指定。')
+        }
       } else {
-        ws = workspaces.find((w) => workspaceId(w) === state.workspaceId)
-          ?? workspaces.find((w) => normalizeText(w?.title) === normalizeText('主协调台'))
+        // No explicit workspace: pick the most recently updated real workspace.
+        ws = [...usable].sort((a, b) => timeOf(b?.updatedAt) - timeOf(a?.updatedAt))[0]
       }
-      if (ws === undefined) throw new Error('mc_spawn_thread: 找不到默认的主协调台工作区；请用 mc_list_workspaces 查一个工作区名并用 workspace 指定。')
+      if (ws === undefined) throw new Error('mc_spawn_thread: 还没有可用的真实工作区（主协调目录不算）；请先用 mc_list_workspaces 查看工作区，用 workspace 参数指定，或先让用户添加工作区。')
       if (typeof controller.create !== 'function') throw new Error('mc_spawn_thread: 宿主不支持创建会话（sessionController.create 不可用）')
       const created = await controller.create({ workspaceId: workspaceId(ws) })
       const sessionId = created?.sessionId

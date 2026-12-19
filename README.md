@@ -6,7 +6,7 @@ A pinned lead-agent window for [DeepSeek Harness](https://github.com/deepseek-ai
 
 ## What you get
 
-- A dedicated workspace **主协调台** (`~/.dsh/main-coordinator/workspace`) and one pinned thread **《主协调 · Main Coordinator》** at the top of the sidebar. Workspace registration, pinning, title and archival all go through the host's own `workspaceRegistry` / `sessionController`, so it behaves like a thread pinned by hand.
+- One pinned thread **《主协调 · Main Coordinator》** at the top of the sidebar (it belongs to no workspace and sits pinned under “未分组”). Its working directory is `~/.dsh/main-coordinator/workspace`, but that directory is **never registered as a DSH workspace** — so the coordinator stays unique: the sidebar offers no “new thread” button beside it, and no second thread can slip into the coordinator's own space. Pinning and the title go through the host's own `workspaceRegistry` / `sessionController`, like a thread pinned by hand.
 - A set of nine `mc_*` coordination tools that only the coordinator thread can see. **The coordinator is a dispatcher, never a worker**: it cannot run commands, read or edit files, search the web or drive the desktop — those execution tools are hidden from its view (`agent.ctx.tools.restrict({ allow })`) and any remaining one is refused by a hard guard (`agent.ctx.tools.guard`). Every other agent gets the nine `mc_*` tools denied, so ordinary threads can neither see them nor call them.
 - A coordinator-only system prompt (identity, tool map, working method, boundaries) injected only into that thread.
 - **Thread reports**: when a thread you dispatched to finishes its turn, the coordinator receives a compact `【线程回报】` message (outcome, summary, thread id, workspace) and wakes up to fold it into the plan. Reports are tied to the exact dispatched message, so an unrelated turn started by a human in that thread does not produce a false report.
@@ -32,9 +32,11 @@ dsh plugin --profile desktop add https://github.com/vecyang1/dsh-main-coordinato
 dsh plugin --profile desktop add github:vecyang1/dsh-main-coordinator
 ```
 
-Then reload or restart the profile. On first load the plugin creates the `主协调台` workspace, the coordinator thread and `~/.dsh/main-coordinator/state.json`.
+Then reload or restart the profile. On first load the plugin creates the pinned coordinator thread, `~/.dsh/main-coordinator/state.json`, and its private working directory `~/.dsh/main-coordinator/workspace` (only used as a cwd, not as a workspace).
 
-To disable it: turn off the **Main Coordinator** row in **Plugins**, or remove `dsh-main-coordinator` from your profile. Disabling removes the tools, the prompt and the relay; the `主协调台` workspace, the coordinator thread and its history stay where they are.
+To disable it: turn off the **Main Coordinator** row in **Plugins**, or remove `dsh-main-coordinator` from your profile. Disabling removes the tools, the prompt and the relay; the coordinator thread and its history stay where they are.
+
+**Upgrading (≤0.1.1 → 0.1.2)**: the legacy `主协调台` workspace registration is removed automatically (its directory and all session logs are kept); the coordinator moves to “未分组” and stays pinned. Any other thread that used to live in `主协调台` moves there as well; it remains an ordinary thread (not a coordinator) and can be moved or archived from the sidebar.
 
 ## Usage
 
@@ -60,7 +62,7 @@ Only the coordinator thread can see these. Tool descriptions and the coordinator
 | `mc_thread_status` | Status digest for one or several threads: running/idle, last turn outcome, last user/assistant message, and whether a dispatched report is pending. |
 | `mc_read_thread` | Reads the last N turns of a thread (user/assistant text plus the number of tool calls per turn), for checking background, progress and deliverable quality. |
 | `mc_send_message` | Sends a task, follow-up or correction to any thread. Target by `session_id` or by `title` (plus optional `workspace`). Mode `steer` (default) wakes an idle thread immediately and joins a busy thread's current turn; `followup` queues for its next turn. |
-| `mc_spawn_thread` | Creates a new thread in a chosen workspace (default: 主协调台) and immediately dispatches its first task; optional `title`. |
+| `mc_spawn_thread` | Creates a new thread in a chosen workspace (when omitted, the most recently updated real workspace is used; the coordinator directory and “主协调台” are always refused) and immediately dispatches its first task; optional `title`. |
 | `mc_wait_threads` | Explicitly waits for threads to finish their current turn (up to 240 seconds). Normally unnecessary — reports arrive on their own. |
 
 All arguments are validated against the host's supported JSON Schema subset (`type`, `properties`, `required`, `additionalProperties`, `enum`, `items`, `description`).
@@ -77,9 +79,9 @@ All arguments are validated against the host's supported JSON Schema subset (`ty
 
 ## State and self-healing
 
-- `~/.dsh/main-coordinator/state.json` holds `{ version, coordinatorId, workspaceId, updatedAt }`.
-- On load the plugin reuses that coordinator thread. If it was archived or no longer exists, the plugin archives nothing, creates a new coordinator thread in `主协调台`, renames it `主协调 · Main Coordinator` and pins it.
-- When creating the coordinator the plugin writes `coordinatorId` into runtime state *before* calling `sessionController.create({ workspaceId, sessionId })`, so the tool gate on `agent/created` recognises the new thread as the coordinator. (An agent whose tools were restricted cannot be un-restricted later; the restriction lives as long as the agent.)
+- `~/.dsh/main-coordinator/state.json` holds `{ version, coordinatorId, workspaceId, updatedAt }`; `workspaceId` is kept only for compatibility and is now always `undefined`.
+- On load the plugin first removes the legacy `主协调台` workspace registration (`workspaceRegistry.delete`; directory and logs are kept), then reuses the persisted coordinator thread. If it was archived or no longer exists, the plugin creates a new coordinator thread (with `cwd` = `~/.dsh/main-coordinator/workspace` and **no** `workspaceId`), renames it `主协调 · Main Coordinator` and pins it.
+- When creating the coordinator the plugin writes `coordinatorId` into runtime state *before* calling `sessionController.create({ cwd: workspaceDir, sessionId })`, so the tool gate on `agent/created` recognises the new thread as the coordinator. (An agent whose tools were restricted cannot be un-restricted later; the restriction lives as long as the agent.)
 - The relay queue is in-memory only. If DSH restarts while a dispatched thread is mid-turn, that turn's report is lost; the coordinator can recover by reading the thread again with `mc_thread_status` / `mc_read_thread`.
 
 ## Project layout
@@ -97,7 +99,7 @@ All arguments are validated against the host's supported JSON Schema subset (`ty
 ## Permissions and privacy
 
 - Reads local session titles and transcripts **only** through the host's own services (`workspaceRegistry`, `sessionController`, `sessionQuery`); it never reads session files directly.
-- Writes only `~/.dsh/main-coordinator/state.json` and its workspace directory, using the host's workspace registry (which persists its own `workspace.json`).
+- Writes only `~/.dsh/main-coordinator/state.json` and its private working directory; pins and the workspace list are persisted by the host's own `workspace.json`.
 - Sends messages only to threads of the same DSH profile, through `sessionController.resolveAgent(...).followup(...)`.
 - Makes no network requests and stores no telemetry.
 
@@ -108,7 +110,7 @@ All arguments are validated against the host's supported JSON Schema subset (`ty
 - **Text only**: `mc_read_thread` returns user/assistant text and tool-call counts — not tool arguments/results, images or attachments.
 - **Guard relies on host APIs**: `agent.ctx.tools.restrict` and `agent.ctx.tools.guard` are public host APIs; dropping the CUA provider's `cua_run_code` inclusion from the agent's own tool layer relies on the current DSH tools-layer internals. If a future DSH change makes that cleanup unavailable, the hard guard still refuses every non-`mc_*` call (the tool may reappear in the list but stays uncallable).
 - **One coordinator per profile**, stored under `~/.dsh/main-coordinator`.
-- **No visual sidebar badge**: the plugin adds no UI of its own; the pinned thread and workspace are created by the host. If a sidebar plugin hides or reorders pinned threads, the coordinator may only be visible in the workspace list.
+- **No visual sidebar badge**: the plugin adds no UI of its own; the pinned state is stored by the host. If a sidebar plugin hides or reorders pinned threads, the coordinator may only be visible under “未分组”.
 
 ## Development
 

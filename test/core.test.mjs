@@ -113,11 +113,17 @@ function makeHarness() {
     archivedSessionIds: [],
     pinned: [],
     createCalls: [],
+    deleted: [],
     async create(path, title) {
       const ws = { id: 'ws-1', title, path, sessionIds: [] }
       this.workspaces.push(ws)
       this.createCalls.push({ path, title })
       return ws
+    },
+    async delete(id) {
+      this.deleted.push(id)
+      this.workspaces = this.workspaces.filter((w) => w.id !== id)
+      return true
     },
     list() { return this.workspaces },
     async pinSession(id) { this.pinned.push(id) },
@@ -129,11 +135,16 @@ function makeHarness() {
     async list() { return { items: this.summaries.map((s) => ({ ...s })) } },
     async create(req) {
       this.created.push(req)
-      registry.workspaces[0].sessionIds.push(req.sessionId)
-      this.summaries.push({ sessionId: req.sessionId, running: false, blank: false })
-      return { sessionId: req.sessionId }
+      const sessionId = req.sessionId ?? `session-spawn-${this.created.length}`
+      const owner = registry.workspaces.find((w) => w.id === req.workspaceId)
+      if (owner !== undefined) owner.sessionIds.push(sessionId)
+      this.summaries.push({ sessionId, running: false, blank: false })
+      return { sessionId }
     },
     async rename(r) { this.renamed.push(r) },
+    async resolveAgent(id) {
+      return { agent: { id, steer() {}, followup() {} } }
+    },
   }
   const services = { workspaceRegistry: registry, sessionController: controller, sessionQuery: { readTitle: async () => undefined } }
   const ctx = {
@@ -162,7 +173,12 @@ test('apply bootstraps a pinned coordinator, injects prompt only there, and gate
     await sleep(80)
     assert.equal(h.controller.created.length, 1)
     const ws = h.controller.created[0]
-    assert.equal(ws.workspaceId, 'ws-1')
+    // The coordinator lives OUTSIDE the workspace list: created with cwd only,
+    // and no "主协调台" workspace is registered for it.
+    assert.equal(ws.workspaceId, undefined)
+    assert.equal(ws.cwd, join(home, 'main-coordinator', 'workspace'))
+    assert.equal(h.registry.createCalls.length, 0)
+    assert.equal(h.registry.workspaces.length, 0)
     assert.ok(ws.sessionId.startsWith('session-'))
     assert.deepEqual(h.registry.pinned, [ws.sessionId])
     assert.equal(h.controller.renamed[0].title, '主协调 · Main Coordinator')
@@ -220,7 +236,7 @@ test('apply bootstraps a pinned coordinator, injects prompt only there, and gate
 
     const saved = JSON.parse(readFileSync(join(home, 'main-coordinator', 'state.json'), 'utf8'))
     assert.equal(saved.coordinatorId, ws.sessionId)
-    assert.equal(saved.workspaceId, 'ws-1')
+    assert.equal(saved.workspaceId, undefined)
 
     // A second apply (plugin reload) reuses the persisted coordinator.
     const h2 = makeHarness()
@@ -241,6 +257,79 @@ test('apply bootstraps a pinned coordinator, injects prompt only there, and gate
     assert.equal(liveGuards.length, 1)
     assert.equal(typeof liveGuards[0]({ name: 'cua_run_code' })?.reason, 'string')
     assert.deepEqual(h2.registry.pinned, [ws.sessionId])
+  } finally {
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('apply removes the legacy 主协调台 workspace registration and keeps the coordinator pinned outside workspaces', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'mc-test-'))
+  const prevHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  try {
+    const h = makeHarness()
+    // Pre-0.1.2 state: 主协调台 was registered as a workspace holding threads.
+    h.registry.workspaces = [{
+      id: 'ws-legacy',
+      title: '主协调台',
+      path: join(home, 'main-coordinator', 'workspace'),
+      sessionIds: ['session-worker-1'],
+    }]
+    apply(h.ctx)
+    await sleep(80)
+    assert.deepEqual(h.registry.deleted, ['ws-legacy'])
+    assert.equal(h.registry.workspaces.length, 0)
+    const created = h.controller.created[0]
+    assert.equal(created.workspaceId, undefined)
+    assert.equal(created.cwd, join(home, 'main-coordinator', 'workspace'))
+    assert.deepEqual(h.registry.pinned, [created.sessionId])
+    // A second apply does not try to delete again (no registration left).
+    const h2 = makeHarness()
+    h2.registry.workspaces = h.registry.workspaces
+    h2.controller.summaries = h.controller.summaries
+    apply(h2.ctx)
+    await sleep(80)
+    assert.deepEqual(h2.registry.deleted, [])
+    assert.equal(h2.controller.created.length, 0)
+    assert.deepEqual(h2.registry.pinned, [created.sessionId])
+  } finally {
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('mc_spawn_thread picks the most recently updated real workspace and refuses the coordinator workspace', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'mc-test-'))
+  const prevHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  try {
+    const h = makeHarness()
+    h.registry.workspaces = [
+      { id: 'ws-a', title: 'Alpha', path: join(home, 'projects', 'alpha'), sessionIds: [], updatedAt: 100 },
+      { id: 'ws-b', title: 'Beta', path: join(home, 'projects', 'beta'), sessionIds: [], updatedAt: 200 },
+      { id: 'ws-decoy', title: '主协调台', path: '/tmp/not-the-coordinator-dir', sessionIds: [], updatedAt: 999 },
+    ]
+    apply(h.ctx)
+    await sleep(80)
+    const coordId = h.controller.created[0].sessionId
+    assert.equal(h.controller.created[0].workspaceId, undefined)
+    const spawn = h.tools.find((t) => t.name === 'mc_spawn_thread')
+    const exec = { agent: { id: coordId } }
+
+    const out = await spawn.execute({ message: '做一件事' }, exec)
+    assert.match(out, /Beta/)
+    assert.equal(h.controller.created.length, 2)
+    assert.equal(h.controller.created[1].workspaceId, 'ws-b')
+
+    await assert.rejects(() => spawn.execute({ message: 'x', workspace: '主协调台' }, exec), /主协调线程/)
+    assert.equal(h.controller.created.length, 2)
+
+    const out2 = await spawn.execute({ message: '再来一件', workspace: 'Alpha' }, exec)
+    assert.match(out2, /Alpha/)
+    assert.equal(h.controller.created[2].workspaceId, 'ws-a')
   } finally {
     if (prevHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = prevHome
