@@ -23,7 +23,7 @@ import { join, resolve } from 'node:path'
 import { createBoard } from './src/host/board.js'
 import { createBoardRemote } from './src/host/board-remote.js'
 import { createRelay } from './src/host/relay.js'
-import { createTools, TOOL_NAMES } from './src/host/tools.js'
+import { createThreadCatalog, createTools, TOOL_NAMES } from './src/host/tools.js'
 import { COORDINATOR_PROMPT } from './src/host/prompt.js'
 
 export const name = 'dsh-main-coordinator'
@@ -255,7 +255,13 @@ export function apply(ctx) {
   // Read-only Typert remote consumed by the coordinator's input-dock board.
   if (typeof ctx.provide === 'function') {
     try {
-      createBoardRemote({ board, getCoordinatorId: () => state.coordinatorId, ctx })
+      const threadCatalog = createThreadCatalog({ ctx, logger })
+      createBoardRemote({
+        board,
+        getCoordinatorId: () => state.coordinatorId,
+        ctx,
+        listThreads: () => threadCatalog.buildCatalog(),
+      })
     } catch (error) {
       logger(`dsh-main-coordinator: 注册线程看板远程服务失败（看板暂不可用）：${error instanceof Error ? error.message : String(error)}`)
     }

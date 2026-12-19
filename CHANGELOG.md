@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-20
+
+### Added
+
+- **The board now covers every thread, in three groups.** `remote.mainCoordinator.board()` returns a thread catalog alongside the dispatch ledger: `进行中` (an agent turn is running), `已完成` (settled dispatches plus threads whose title starts with `d ` — the user's done mark) and `空闲` (the rest). Rows carry title, workspace, age and a one-line context; clicking a row opens the thread. `remote.mainCoordinator.meta()` exposes just `{ coordinatorId }` for the cheap identity probe.
+- **Optional right-sidebar board tab.** The same board is available as a tab in the existing right sidebar (`sidebarRightTabs.register`, id `dsh-main-coordinator`, kind `dsh-main-coordinator-board`), opened from “在侧栏打开” on the strip or the sidebar `+` guide. It has 进行中 / 已完成 / 空闲 chips and pages rows 20 at a time. It never auto-opens, does not modify the existing sidebar panels, and closing the tab restores the previous panel.
+- **Density controls.** The dock strip is **collapsed to a single summary line by default**; expanding is height-capped (`max-height: min(40vh, 360px)`, the body scrolls), groups toggle independently (idle is collapsed by default), and each group shows a bounded page (running 10, done 5, idle 3) with a “显示更多（还有 N 条）” button.
+
+### Fixed
+
+- **The board dock no longer hangs or floods the host.** Only the coordinator session polls the board: a cheap `meta` identity probe lets every other session render nothing without touching the thread catalog. Polling is single-flight (`setTimeout` after completion) instead of overlapping `setInterval` requests.
+- **Thread catalog is cached and coalesced on the host.** `board()` no longer rebuilds the full catalog on every request: refreshes run in the background with a 15s TTL and 30s failure backoff, and titles come from list-summary projections first (log folding only for a bounded batch of missing titles).
+- Removed the temporary `[MC-DEBUG]` dock strip and `/tmp/mc-board-calls.log` instrumentation.
+
+### Tests
+
+- 19 tests pass (16 → 19): board classification, remote caching/coalescing, client registration (dock strip default-collapsed, sidebar tab type + title slot + body slot).
+
 ## [0.2.0] - 2026-12-19
 
 ### Added

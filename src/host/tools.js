@@ -176,26 +176,12 @@ function truncateTail(text, max = 400) {
 }
 
 /**
- * @param {{ctx: any, state: {coordinatorId?: string}, relay: any, logger?: (message: string) => void}} deps
+ * Shared read-only thread catalog over workspaceRegistry + sessionController +
+ * sessionQuery. Used by the mc_* tools and by the dispatch board remote.
+ *
+ * @param {{ctx: any, logger?: (message: string) => void}} deps
  */
-export function createTools({ ctx, state, relay, logger = () => {}, coordinatorDir = '' }) {
-  /**
-   * The coordinator's private home directory is NOT a workspace: worker
-   * threads must never be created inside it (see index.js).
-   * @param {any} ws
-   */
-  function isCoordinatorWorkspace(ws) {
-    if (ws === undefined || ws === null) return false
-    if (typeof coordinatorDir === 'string' && coordinatorDir !== '' && typeof ws.path === 'string' && ws.path !== '') {
-      try {
-        if (resolve(ws.path) === resolve(coordinatorDir)) return true
-      } catch {
-        // fall through to the title check
-      }
-    }
-    return normalizeText(ws.title) === normalizeText('主协调台')
-  }
-
+export function createThreadCatalog({ ctx, logger = () => {} }) {
   /**
    * @returns {{registry: any, controller: any, query: any}}
    */
@@ -237,12 +223,25 @@ export function createTools({ ctx, state, relay, logger = () => {}, coordinatorD
     } catch {
       archived = new Set()
     }
-    const ids = [...new Set(summaries.map((s) => s.sessionId))]
     /** @type {Map<string, string>} */
     const titles = new Map()
-    if (query !== undefined && typeof query.readTitleSnapshots === 'function' && ids.length > 0) {
+    for (const summary of summaries) {
+      const sessionId = summary?.sessionId
+      if (typeof sessionId !== 'string' || sessionId === '') continue
+      const projected = summary?.projections?.values?.title
+      const title = typeof summary?.title === 'string'
+        ? summary.title
+        : (typeof projected === 'string' ? projected : '')
+      if (title.trim() !== '') titles.set(sessionId, title.trim())
+    }
+    // Titles missing from the list summary are folded from logs in a small
+    // bounded batch; avoid loading every cold session log on each refresh.
+    const missingIds = [...new Set(summaries.map((s) => s.sessionId))]
+      .filter((id) => typeof id === 'string' && id !== '' && !titles.has(id))
+      .slice(0, 60)
+    if (query !== undefined && typeof query.readTitleSnapshots === 'function' && missingIds.length > 0) {
       try {
-        const observations = await query.readTitleSnapshots(ids)
+        const observations = await query.readTitleSnapshots(missingIds)
         for (const obs of Array.isArray(observations) ? observations : []) {
           if (obs?.status !== 'fulfilled') continue
           const value = obs.value
@@ -272,6 +271,32 @@ export function createTools({ ctx, state, relay, logger = () => {}, coordinatorD
       }
     })
     return { workspaces, threads }
+  }
+
+  return { listSummaries, buildCatalog, requireServices }
+}
+
+/**
+ * @param {{ctx: any, state: {coordinatorId?: string}, relay: any, logger?: (message: string) => void, coordinatorDir?: string}} deps
+ */
+export function createTools({ ctx, state, relay, logger = () => {}, coordinatorDir = '' }) {
+  const { listSummaries, buildCatalog, requireServices } = createThreadCatalog({ ctx, logger })
+
+  /**
+   * The coordinator's private home directory is NOT a workspace: worker
+   * threads must never be created inside it (see index.js).
+   * @param {any} ws
+   */
+  function isCoordinatorWorkspace(ws) {
+    if (ws === undefined || ws === null) return false
+    if (typeof coordinatorDir === 'string' && coordinatorDir !== '' && typeof ws.path === 'string' && ws.path !== '') {
+      try {
+        if (resolve(ws.path) === resolve(coordinatorDir)) return true
+      } catch {
+        // fall through to the title check
+      }
+    }
+    return normalizeText(ws.title) === normalizeText('主协调台')
   }
 
   /** @param {any} thread */

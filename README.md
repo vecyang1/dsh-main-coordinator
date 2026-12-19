@@ -10,7 +10,7 @@ A pinned lead-agent window for [DeepSeek Harness](https://github.com/deepseek-ai
 - A set of eight `mc_*` coordination tools that only the coordinator thread can see. **The coordinator is a dispatcher, never a worker**: it cannot run commands, read or edit files, search the web or drive the desktop — those execution tools are hidden from its view (`agent.ctx.tools.restrict({ allow })`) and any remaining one is refused by a hard guard (`agent.ctx.tools.guard`). Every other agent gets the eight `mc_*` tools denied, so ordinary threads can neither see them nor call them.
 - A coordinator-only system prompt (identity, tool map, working method, boundaries) injected only into that thread.
 - **Thread reports**: when a thread you dispatched to finishes its turn, the coordinator receives a compact `【线程回报】` message (outcome, summary, thread id, workspace) and wakes up to fold it into the plan. Reports are tied to the exact dispatched message, so an unrelated turn started by a human in that thread does not produce a false report.
-- **Dispatch board (`线程看板`)**: a thin strip above the coordinator's composer (only in the coordinator thread) showing what it dispatched: `进行中 N` / `已完成 N`, expandable to rows with task text, thread, workspace, time and outcome; clicking a row opens that thread. It reads a durable copy of the dispatch ledger (`~/.dsh/main-coordinator/board.json`, last ~80 finished rows), so it survives restarts. The coordinator dispatches and ends its turn; there is no blocking wait tool.
+- **Dispatch board (`线程看板`)**: a one-line summary strip above the coordinator's composer (only in the coordinator thread, collapsed by default): `进行中 N` / `已完成 N` / `空闲 N`. Expanding it lists threads by group (task line, workspace, time, outcome); clicking a row opens that thread. The expanded body is height-capped and scrolls, showing a bounded page per group (running 10, done 5, idle 3 — idle collapsed by default) with a “Show more” control. Done covers settled dispatches and threads whose title starts with `d `; idle is everything else that is not running. An optional right-sidebar `线程看板` tab is available too (registered through the official `sidebarRightTabs`; open it from “Open in sidebar” on the strip or the sidebar + guide): chips filter running/done/idle and rows page 20 at a time. It never opens by itself and leaves the existing sidebar panels alone — closing the tab brings back the previous 环境/上下文 panel. The coordinator dispatches and ends its turn; there is no blocking wait tool.
 - **Self-healing state**: if the coordinator thread is archived or missing, the plugin creates a fresh one, names it `主协调 · Main Coordinator`, pins it and keeps going.
 
 ## Requirements
@@ -97,7 +97,7 @@ Each dispatch is also written to the board ledger with `status: "running"` and s
 | `src/host/board.js` | Durable dispatch ledger (`board.json`): open / settle / cancel / failSession / expire / list. |
 | `src/host/board-remote.js` | Read-only `board()` remote (`remote.mainCoordinator`) consumed by the client strip. |
 | `src/host/relay.js` | Track, settle, merge and deliver thread reports; keeps the board in sync. |
-| `client.js` | Browser half: registers the coordinator-only `线程看板` strip on `conversation.input.dock`. |
+| `client.js` | Browser half: the coordinator-only `线程看板` strip on `conversation.input.dock` (collapsed by default) plus the optional right-sidebar `线程看板` tab. |
 | `src/host/transcript.js` | Reads `sessionQuery.readSession` events and folds them into turns (user/assistant text, tool-call counts, outcome mapping, rendering, size limits). |
 | `src/host/message.js` | User-message construction, text extraction, time/truncation helpers. |
 | `src/host/prompt.js` | Coordinator-only system prompt. |
@@ -117,7 +117,7 @@ Each dispatch is also written to the board ledger with `status: "running"` and s
 - **Text only**: `mc_read_thread` returns user/assistant text and tool-call counts — not tool arguments/results, images or attachments.
 - **Guard relies on host APIs**: `agent.ctx.tools.restrict` and `agent.ctx.tools.guard` are public host APIs; dropping the CUA provider's `cua_run_code` inclusion from the agent's own tool layer relies on the current DSH tools-layer internals. If a future DSH change makes that cleanup unavailable, the hard guard still refuses every non-`mc_*` call (the tool may reappear in the list but stays uncallable).
 - **One coordinator per profile**, stored under `~/.dsh/main-coordinator`.
-- **The only UI is the dock strip**: `线程看板` renders above the coordinator's composer in web/desktop profiles; the sidebar itself is untouched (the pinned state is stored by the host). If a sidebar plugin hides or reorders pinned threads, the coordinator may only be visible under “未分组”.
+- **UI surface**: the main entry of `线程看板` is the dock strip above the composer (collapsed by default); the optional right-sidebar tab registers through the official `sidebarRightTabs` and only occupies the sidebar while open (closing it restores the previous panel). If a sidebar plugin hides or reorders pinned threads, the coordinator may only be visible under “未分组”.
 
 ## Development
 

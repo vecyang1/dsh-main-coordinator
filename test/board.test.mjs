@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createBoard } from '../src/host/board.js'
-import { createBoardRemote } from '../src/host/board-remote.js'
+import { classifyBoardThreads, createBoardRemote, isDoneTitle } from '../src/host/board-remote.js'
 import { createRelay } from '../src/host/relay.js'
 import { createUserMessage, textOf } from '../src/host/message.js'
 
@@ -170,19 +170,129 @@ test('board remote exposes a read-only board() returning coordinatorId and tasks
   assert.equal(remote.typertRemote.service, remote)
   const marker = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(remote), '@deepseek-ai/dsh-typert-protocol/remote-methods').value
   assert.equal(marker.version, 1)
-  assert.deepEqual(marker.methods.map((method) => method.method), ['board'])
+  assert.deepEqual(marker.methods.map((method) => method.method), ['board', 'meta'])
 
   const snapshot = await remote.board()
   assert.equal(snapshot.coordinatorId, 'coord')
   assert.deepEqual(snapshot.tasks, tasks)
+  // No thread catalog was supplied, so the running ledger row still shows up.
+  assert.deepEqual(snapshot.threads.map((row) => [row.sessionId, row.state]), [['s1', 'running']])
+  assert.equal(snapshot.threadsUnavailable, false)
   assert.equal(typeof snapshot.now, 'number')
   // Returning a copy keeps callers from mutating the board store's rows.
   snapshot.tasks[0].status = 'done'
   assert.equal((await remote.board()).tasks[0].status, 'running')
+  const identity = remote.meta()
+  assert.equal(identity.coordinatorId, 'coord')
+  assert.equal(typeof identity.now, 'number')
 })
 
-test('client module registers a coordinator-only board strip on the input dock', async () => {
-  const calls = { locale: [], slots: [] }
+test('board remote caches the thread catalog and coalesces concurrent refreshes', async () => {
+  const ctx = { provide: () => {} }
+  let calls = 0
+  let release
+  const remote = createBoardRemote({
+    board: { list: () => [] },
+    getCoordinatorId: () => 'coord',
+    ctx,
+    catalogTtlMs: 60_000,
+    catalogFirstWaitMs: 200,
+    listThreads: async () => {
+      calls += 1
+      await new Promise((resolve) => { release = resolve })
+      return { threads: [{ sessionId: 's1', title: '线程一', updatedAt: 10 }] }
+    },
+  })
+  const first = remote.board()
+  const second = remote.board()
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.equal(calls, 1)
+  release()
+  const [a, b] = await Promise.all([first, second])
+  assert.equal(a.threads[0].sessionId, 's1')
+  assert.equal(b.threads[0].sessionId, 's1')
+  assert.equal(a.threadsUnavailable, false)
+  await remote.board()
+  assert.equal(calls, 1)
+})
+
+test('classifyBoardThreads groups every ordinary thread into running / done / idle', () => {
+  const threads = [
+    { sessionId: 'run', title: '正在跑', workspaceId: 'w1', workspaceTitle: 'W1', running: true, archived: false, blank: false, updatedAt: 100 },
+    { sessionId: 'marked', title: 'd 已标记完成', workspaceId: 'w1', workspaceTitle: 'W1', running: false, archived: false, updatedAt: 90 },
+    { sessionId: 'settled', title: '派发结束', workspaceId: 'w2', workspaceTitle: 'W2', running: false, archived: false, updatedAt: 80 },
+    { sessionId: 'failed', title: '派发失败', workspaceId: 'w2', workspaceTitle: 'W2', running: false, archived: false, updatedAt: 70 },
+    { sessionId: 'idle', title: '空闲线程', workspaceId: 'w2', workspaceTitle: 'W2', running: false, archived: false, updatedAt: 60 },
+    { sessionId: 'arch', title: '归档线程', archived: true, updatedAt: 50 },
+    { sessionId: 'sub', title: '子代理', origin: 'subagent', updatedAt: 40 },
+    { sessionId: 'side', title: '旁路', origin: 'side', updatedAt: 30 },
+    { sessionId: 'blank', title: '', blank: true, updatedAt: 20 },
+    { sessionId: 'coord', title: '主协调', running: true, updatedAt: 10 },
+  ]
+  const tasks = [
+    { messageId: 'm1', sessionId: 'settled', status: 'done', task: '做A', summary: 'A好了', dispatchedAt: 500, finishedAt: 520 },
+    { messageId: 'm2', sessionId: 'failed', status: 'failed', task: '做B', summary: '失败了', dispatchedAt: 510, finishedAt: 530 },
+    { messageId: 'm3', sessionId: 'run', status: 'running', task: '做C', dispatchedAt: 540 },
+    { messageId: 'm4', sessionId: 'ghost', status: 'running', task: '幽灵任务', dispatchedAt: 550 },
+  ]
+  const rows = classifyBoardThreads(threads, tasks, 'coord')
+  const byId = Object.fromEntries(rows.map((row) => [row.sessionId, row]))
+  assert.equal(byId.coord, undefined)
+  assert.equal(byId.arch, undefined)
+  assert.equal(byId.sub, undefined)
+  assert.equal(byId.side, undefined)
+  assert.equal(byId.blank, undefined)
+  assert.equal(byId.run.state, 'running')
+  assert.equal(byId.run.task, '做C')
+  assert.equal(byId.marked.state, 'done')
+  assert.equal(byId.marked.failed, false)
+  assert.equal(byId.settled.state, 'done')
+  assert.equal(byId.settled.summary, 'A好了')
+  assert.equal(byId.failed.state, 'done')
+  assert.equal(byId.failed.failed, true)
+  assert.equal(byId.idle.state, 'idle')
+  assert.equal(byId.ghost.state, 'running')
+  assert.equal(byId.ghost.task, '幽灵任务')
+  assert.equal(isDoneTitle('d 已做'), true)
+  assert.equal(isDoneTitle('done'), false)
+  assert.equal(isDoneTitle('D 大写不算'), false)
+  assert.equal(isDoneTitle('text d x'), false)
+})
+
+test('board remote returns thread rows from listThreads and degrades when it fails', async () => {
+  const ctx = { provide: () => {} }
+  const tasks = [{ messageId: 'm1', sessionId: 's1', status: 'running', task: '做T', dispatchedAt: 100 }]
+  const remote = createBoardRemote({
+    board: { list: () => tasks.map((task) => ({ ...task })) },
+    getCoordinatorId: () => 'coord',
+    ctx,
+    listThreads: async () => ({
+      threads: [
+        { sessionId: 's1', title: '线程一', workspaceTitle: 'WS', running: true, updatedAt: 100 },
+        { sessionId: 's2', title: 'd 线程二', workspaceTitle: 'WS', running: false, updatedAt: 90 },
+        { sessionId: 'coord', title: '主协调', running: true, updatedAt: 50 },
+      ],
+    }),
+  })
+  const snapshot = await remote.board()
+  assert.equal(snapshot.threadsUnavailable, false)
+  assert.deepEqual(snapshot.threads.map((row) => [row.sessionId, row.state]), [['s1', 'running'], ['s2', 'done']])
+  assert.equal(snapshot.threads[0].task, '做T')
+
+  const broken = createBoardRemote({
+    board: { list: () => tasks.map((task) => ({ ...task })) },
+    getCoordinatorId: () => 'coord',
+    ctx,
+    listThreads: async () => { throw new Error('catalog down') },
+  })
+  const degraded = await broken.board()
+  assert.equal(degraded.threadsUnavailable, true)
+  assert.equal(degraded.tasks.length, 1)
+  assert.deepEqual(degraded.threads.map((row) => [row.sessionId, row.state]), [['s1', 'running']])
+})
+
+test('client module registers the dock strip, default-collapsed, plus an optional sidebar tab', async () => {
+  const calls = { locale: [], slots: [], sidebarTabs: [] }
   let loaded
   globalThis.window = { __ModuleLoader__: { load: (definition) => { loaded = definition } } }
   try {
@@ -203,17 +313,23 @@ test('client module registers a coordinator-only board strip on the input dock',
     return react
   })
   assert.equal(typeof plugin.apply, 'function')
-  assert.deepEqual([...plugin.inject], ['slots', 'sessions', 'locale'])
+  assert.deepEqual([...plugin.inject], ['slots', 'sessions', 'locale', 'sidebarRightTabs'])
 
   const effects = []
-  let registered
+  const registrations = []
   const ctx = {
     effect: (fn) => { effects.push(fn()); return () => {} },
-    locale: { register: (ns, dictionary) => { calls.locale.push({ ns, dictionary }); return () => {} } },
+    locale: {
+      register: (ns, dictionary) => { calls.locale.push({ ns, dictionary }); return () => {} },
+      bind: () => (key) => key,
+    },
+    sidebarRightTabs: {
+      register: (options) => { calls.sidebarTabs.push(options); return () => {} },
+    },
     inject: () => {},
     slots: {
       inject: (name, fn) => { calls.slots.push(name); return fn() },
-      register: (options, component) => { registered = { options, component }; return () => {} },
+      register: (options, component) => { registrations.push({ options, component }); return () => {} },
     },
     get: () => undefined,
     sessions: {},
@@ -222,14 +338,46 @@ test('client module registers a coordinator-only board strip on the input dock',
   assert.deepEqual(calls.locale.map((entry) => entry.ns), ['dsh-main-coordinator'])
   assert.ok(calls.locale[0].dictionary.zh['board.title'])
   assert.ok(calls.locale[0].dictionary.en['board.title'])
-  assert.deepEqual(calls.slots, ['conversation.input.dock'])
-  assert.equal(registered.options.name, 'conversation.input.dock')
-  assert.equal(registered.options.id, 'dsh-main-coordinator-board')
-  assert.equal(registered.options.locale, 'dsh-main-coordinator')
-  const injected = registered.options.inject()
+  assert.ok(calls.locale[0].dictionary.zh['board.sidebar.open'])
+  assert.ok(calls.locale[0].dictionary.zh['board.showMore'])
+  assert.deepEqual(calls.slots, ['conversation.input.dock', 'sidebar.right.pane.tab.title', 'sidebar.right.pane.tab'])
+  assert.equal(calls.sidebarTabs.length, 1)
+  assert.equal(calls.sidebarTabs[0].id, 'dsh-main-coordinator')
+  assert.equal(calls.sidebarTabs[0].kind, 'dsh-main-coordinator-board')
+  assert.equal(typeof calls.sidebarTabs[0].title(), 'string')
+  assert.equal(calls.sidebarTabs[0].guide.length, 1)
+
+  const dock = registrations[0]
+  assert.equal(dock.options.name, 'conversation.input.dock')
+  assert.equal(dock.options.id, 'dsh-main-coordinator-board')
+  assert.equal(dock.options.locale, 'dsh-main-coordinator')
+  const injected = dock.options.inject()
   assert.equal(typeof injected.callBoard, 'function')
+  assert.equal(typeof injected.callMeta, 'function')
   assert.equal(typeof injected.getRemoteState, 'function')
   assert.equal(typeof injected.openSession, 'function')
-  assert.equal(registered.component.name, 'ThreadBoard')
+  assert.equal(typeof injected.openSidebar, 'function')
+  assert.equal(dock.component.name, 'ThreadBoard')
+
+  const titleSlot = registrations[1]
+  assert.equal(titleSlot.options.key, 'dsh-main-coordinator')
+  assert.equal(titleSlot.component.name, 'BoardTabTitle')
+
+  const sidebar = registrations[2]
+  assert.equal(sidebar.options.name, 'sidebar.right.pane.tab')
+  assert.equal(sidebar.options.key, 'dsh-main-coordinator')
+  assert.equal(sidebar.options.locale, 'dsh-main-coordinator')
+  assert.equal(typeof sidebar.options.inject().callBoard, 'function')
+  assert.equal(sidebar.component.name, 'SidebarBoard')
+
+  const clientSource = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  assert.equal(clientSource.includes('[MC-DEBUG]'), false)
+  assert.equal(clientSource.includes('mc-board-calls'), false)
+  // The dock strip must start collapsed: expanded is the only boolean state
+  // initialised to false right at the top of ThreadBoard.
+  assert.ok(clientSource.includes("const [expanded, setExpanded] = useState(false)"))
+  // Expanded body is height-capped and scrolls instead of pushing the header out.
+  assert.ok(clientSource.includes('max-height: min(40vh, 360px);'))
+  assert.ok(clientSource.includes("t('board.showMore'"))
   delete globalThis.window
 })

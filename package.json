@@ -1,6 +1,6 @@
 {
   "name": "dsh-main-coordinator",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "description": "Main Coordinator: a pinned lead-agent session that can discover, read, dispatch to and aggregate work across every workspace thread in DeepSeek Harness.",
   "license": "MIT",
