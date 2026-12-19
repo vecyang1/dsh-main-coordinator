@@ -1,0 +1,121 @@
+# dsh-main-coordinator · Main Coordinator
+
+A pinned lead-agent window for [DeepSeek Harness](https://github.com/deepseek-ai): one thread you talk to, which can see every thread in every workspace, read their context, split and dispatch work, receive a report when each target turn ends, and summarize or follow up.
+
+中文文档：[README.zh-CN.md](README.zh-CN.md)
+
+## What you get
+
+- A dedicated workspace **主协调台** (`~/.dsh/main-coordinator/workspace`) and one pinned thread **《主协调 · Main Coordinator》** at the top of the sidebar. Workspace registration, pinning, title and archival all go through the host's own `workspaceRegistry` / `sessionController`, so it behaves like a thread pinned by hand.
+- A set of nine `mc_*` coordination tools that only the coordinator thread can see. Every other agent gets these tools denied through `agent.ctx.tools.restrict`; ordinary threads cannot call them or chain into each other.
+- A coordinator-only system prompt (identity, tool map, working method, boundaries) injected only into that thread.
+- **Thread reports**: when a thread you dispatched to finishes its turn, the coordinator receives a compact `【线程回报】` message (outcome, summary, thread id, workspace) and wakes up to fold it into the plan. Reports are tied to the exact dispatched message, so an unrelated turn started by a human in that thread does not produce a false report.
+- **Self-healing state**: if the coordinator thread is archived or missing, the plugin creates a fresh one, names it `主协调 · Main Coordinator`, pins it and keeps going.
+
+## Requirements
+
+- DeepSeek Harness **0.3.0-rc.3** or a later compatible `0.3.x` (`engines.dsh: ^0.3.0-rc.3`, the version the plugin was built and tested against).
+- A profile that provides the standard host services `workspaceRegistry` and `sessionController`; `sessionQuery` is optional but recommended (it supplies thread titles and full-text search). The standard **Desktop** and **Web** profiles include them.
+- No runtime dependencies, no build step. Pure ESM JavaScript running inside the DSH host process.
+
+## Install
+
+Once the entry is live in [dsh-market](https://github.com/dsh-market/dsh-market), install it from **Plugins → Plugin Market** with one click.
+
+Manual install through the DSH CLI (replace `desktop` with your profile name):
+
+```sh
+# pinned release tarball (recommended)
+dsh plugin --profile desktop add https://github.com/vecyang1/dsh-main-coordinator/releases/download/v0.1.0/dsh-main-coordinator-0.1.0.tgz
+
+# or track the source on main (no build step needed)
+dsh plugin --profile desktop add github:vecyang1/dsh-main-coordinator
+```
+
+Then reload or restart the profile. On first load the plugin creates the `主协调台` workspace, the coordinator thread and `~/.dsh/main-coordinator/state.json`.
+
+To disable it: turn off the **Main Coordinator** row in **Plugins**, or remove `dsh-main-coordinator` from your profile. Disabling removes the tools, the prompt and the relay; the `主协调台` workspace, the coordinator thread and its history stay where they are.
+
+## Usage
+
+Open **《主协调 · Main Coordinator》** and talk to it as your planning desk. For example:
+
+- "List every thread currently running something related to a 1Password task and summarize them for me."
+- "Split the verification work for project X in two: send part A to that thread, part B to this one, and tell me when both are done."
+- "Create a new thread in workspace `2026-12-17 dsh` to do the following: …"
+- "That report looks wrong — re-read the thread and tell the worker exactly what to fix."
+
+The coordinator will usually start with `mc_layout` to see the whole board, then `mc_list_threads` / `mc_search_threads` to locate targets, `mc_read_thread` to read context, `mc_send_message` or `mc_spawn_thread` to dispatch, and simply continue when reports arrive. `mc_wait_threads` is available when it needs to block on a specific set before replying.
+
+## Tools
+
+Only the coordinator thread can see these. Tool descriptions and the coordinator prompt are currently written in Chinese.
+
+| Tool | What it does |
+| --- | --- |
+| `mc_layout` | Console overview: the coordinator's own identity, all workspaces with thread counts, and the threads that are running right now. Read-only; never wakes a thread. |
+| `mc_list_workspaces` | Lists every workspace: title, path, id, thread counts, pinned/archived summary. |
+| `mc_list_threads` | Lists threads (all workspaces or one): title, session id, running/idle, updated time; supports `limit` / `offset`. |
+| `mc_search_threads` | Finds threads across workspaces: first the host's full-text index (`sessionQuery.searchSessions`); when that index is unavailable it falls back to scanning the content of the most recently updated threads (`sessionQuery.filterEvents`, bounded by count and time), and finally to title matching. |
+| `mc_thread_status` | Status digest for one or several threads: running/idle, last turn outcome, last user/assistant message, and whether a dispatched report is pending. |
+| `mc_read_thread` | Reads the last N turns of a thread (user/assistant text plus the number of tool calls per turn), for checking background, progress and deliverable quality. |
+| `mc_send_message` | Sends a task, follow-up or correction to any thread. Target by `session_id` or by `title` (plus optional `workspace`). Mode `steer` (default) wakes an idle thread immediately and joins a busy thread's current turn; `followup` queues for its next turn. |
+| `mc_spawn_thread` | Creates a new thread in a chosen workspace (default: 主协调台) and immediately dispatches its first task; optional `title`. |
+| `mc_wait_threads` | Explicitly waits for threads to finish their current turn (up to 240 seconds). Normally unnecessary — reports arrive on their own. |
+
+All arguments are validated against the host's supported JSON Schema subset (`type`, `properties`, `required`, `additionalProperties`, `enum`, `items`, `description`).
+
+## How reports work
+
+1. Before delivering a message, `mc_send_message` / `mc_spawn_thread` registers the message id with the relay for the target session (`relay.track(sessionId, { messageId })`).
+2. The relay subscribes to `session/event`. A pending report is settled only when that message id is claimed by a turn of the target thread (`agent/inbox/claimed`), and the turn actually ends (`turn/end`). A human's unrelated turn in the same thread never settles someone else's dispatch.
+3. On settlement the relay builds a report of at most ~1200 characters: thread title and id, workspace, outcome (completed / failed / aborted / …), a summary (the last non-empty assistant text of the turn, falling back to the task text), and suggested next actions.
+4. Reports that finish close together are merged into one message; delivery failures are retried with backoff.
+5. Delivery uses `sessionController.resolveAgent(coordinatorId).followup(createUserMessage(...))`: if the coordinator is busy the report queues for its next turn; if it is idle the report wakes it. Turns of the coordinator itself are skipped, and dispatches cannot report to themselves.
+
+## State and self-healing
+
+- `~/.dsh/main-coordinator/state.json` holds `{ version, coordinatorId, workspaceId, updatedAt }`.
+- On load the plugin reuses that coordinator thread. If it was archived or no longer exists, the plugin archives nothing, creates a new coordinator thread in `主协调台`, renames it `主协调 · Main Coordinator` and pins it.
+- When creating the coordinator the plugin writes `coordinatorId` into runtime state *before* calling `sessionController.create({ workspaceId, sessionId })`, so the tool gate on `agent/created` recognises the new thread as the coordinator. (An agent whose tools were restricted cannot be un-restricted later; the restriction lives as long as the agent.)
+- The relay queue is in-memory only. If DSH restarts while a dispatched thread is mid-turn, that turn's report is lost; the coordinator can recover by reading the thread again with `mc_thread_status` / `mc_read_thread`.
+
+## Project layout
+
+| File | Role |
+| --- | --- |
+| `index.js` | Plugin entry (`name`, `inject: ['tools', 'systemPrompt']`, `apply`). Waits for `workspaceRegistry` / `sessionController`, loads or creates coordinator state, injects the system prompt for the coordinator only, registers the tools, gates them on non-coordinator agents, wires the relay and re-checks on `agent/disposed`. |
+| `src/host/tools.js` | The nine `mc_*` tools; catalog building merges workspace membership from `workspaceRegistry`, thread summaries from `sessionController.list()`, and titles from `sessionQuery.readTitleSnapshots()`. |
+| `src/host/relay.js` | Track, settle, merge and deliver thread reports. |
+| `src/host/transcript.js` | Reads `sessionQuery.readSession` events and folds them into turns (user/assistant text, tool-call counts, outcome mapping, rendering, size limits). |
+| `src/host/message.js` | User-message construction, text extraction, time/truncation helpers. |
+| `src/host/prompt.js` | Coordinator-only system prompt. |
+| `test/core.test.mjs`, `test/tools.test.mjs` | `node --test test/*.test.mjs` — transcript folding, relay settlement, tool contract and prompt coverage. |
+
+## Permissions and privacy
+
+- Reads local session titles and transcripts **only** through the host's own services (`workspaceRegistry`, `sessionController`, `sessionQuery`); it never reads session files directly.
+- Writes only `~/.dsh/main-coordinator/state.json` and its workspace directory, using the host's workspace registry (which persists its own `workspace.json`).
+- Sends messages only to threads of the same DSH profile, through `sessionController.resolveAgent(...).followup(...)`.
+- Makes no network requests and stores no telemetry.
+
+## Limitations
+
+- **Chinese-first UI text**: tool descriptions, tool output and the coordinator prompt are in Chinese; the coordinator replies in the language you write in.
+- **Search depends on the index**: with the session-query index disabled (for example `openAt: "never"`), `mc_search_threads` scans the most recently updated 24 threads (40 when a workspace is specified) within a ~9 second budget; older threads are only reachable by title match.
+- **Text only**: `mc_read_thread` returns user/assistant text and tool-call counts — not tool arguments/results, images or attachments.
+- **One coordinator per profile**, stored under `~/.dsh/main-coordinator`.
+- **No visual sidebar badge**: the plugin adds no UI of its own; the pinned thread and workspace are created by the host. If a sidebar plugin hides or reorders pinned threads, the coordinator may only be visible in the workspace list.
+
+## Development
+
+```sh
+npm test          # node --test test/*.test.mjs (Node 20+)
+node --check index.js
+```
+
+There is nothing to build and no runtime dependency. Changes take effect after reloading the plugin in DSH (or restarting the profile).
+
+## License
+
+[MIT](LICENSE)

@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 720 720" role="img" aria-label="Main Coordinator">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1a224e"/>
+      <stop offset="1" stop-color="#090d20"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#fbbf24" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#fbbf24" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="720" height="720" rx="165" fill="url(#bg)"/>
+  <circle cx="360" cy="360" r="330" fill="url(#glow)"/>
+  <circle cx="360" cy="360" r="212" fill="none" stroke="#ffffff" stroke-opacity="0.12" stroke-width="4"/>
+  <g stroke="#fbbf24" stroke-opacity="0.51" stroke-width="11">
+    <path d="M360 360 L360 160"/>
+    <path d="M360 360 L493.2 280"/>
+    <path d="M360 360 L493.2 440"/>
+    <path d="M360 360 L360 560"/>
+    <path d="M360 360 L226.8 440"/>
+    <path d="M360 360 L226.8 280"/>
+  </g>
+  <g stroke="#ffffff" stroke-opacity="0.92" stroke-width="5">
+    <circle cx="360" cy="160" r="36" fill="#34d399"/>
+    <circle cx="493.2" cy="280" r="36" fill="#38bdf8"/>
+    <circle cx="493.2" cy="440" r="36" fill="#34d399"/>
+    <circle cx="360" cy="560" r="36" fill="#38bdf8"/>
+    <circle cx="226.8" cy="440" r="36" fill="#38bdf8"/>
+    <circle cx="226.8" cy="280" r="36" fill="#38bdf8"/>
+  </g>
+  <circle cx="360" cy="360" r="92" fill="#fbbf24" stroke="#ffffff" stroke-opacity="0.96" stroke-width="7"/>
+  <polygon points="360,308 378.2,344.9 419,350.9 390.5,378.6 397.2,419.2 360,399.6 322.8,419.2 329.5,378.6 301,350.9 341.8,344.9" fill="#0d132a"/>
+</svg>

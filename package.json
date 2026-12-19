@@ -1,0 +1,51 @@
+{
+  "name": "dsh-main-coordinator",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Main Coordinator: a pinned lead-agent session that can discover, read, dispatch to and aggregate work across every workspace thread in DeepSeek Harness.",
+  "license": "MIT",
+  "author": "vecyang1 (https://github.com/vecyang1)",
+  "homepage": "https://github.com/vecyang1/dsh-main-coordinator#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vecyang1/dsh-main-coordinator.git"
+  },
+  "bugs": {
+    "url": "https://github.com/vecyang1/dsh-main-coordinator/issues"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "deepseek",
+    "dsh",
+    "main-coordinator",
+    "multi-agent",
+    "orchestration",
+    "task-dispatch"
+  ],
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js"
+  },
+  "files": [
+    "index.js",
+    "src",
+    "cordis.patch.yml",
+    "README.md",
+    "README.zh-CN.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "assets"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.3"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

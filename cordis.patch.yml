@@ -1,0 +1,4 @@
+# Main Coordinator: pin one lead session and give it cross-workspace coordination tools.
+- insert:
+    - id: main-coordinator
+      name: dsh-main-coordinator
