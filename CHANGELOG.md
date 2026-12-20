@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-20
+
+### Fixed
+
+- **Thread reports now survive a DSH restart / plugin reload.** Pending dispatches and undelivered reports were in memory only; after a reload the relay forgot them, no `【线程回报】` was sent, and the board could only show 「已中止」. The dispatch ledger (`board.json`, version 2) now persists a `reported` flag and keeps `running` rows. On load `restore()` rebuilds the pending set and `recover()` replays the target thread's session record: an ended turn is settled and reported with a `重启补收` marker, an in-flight turn is re-attached to live `turn/end` tracking, and a dispatch whose message never reached a turn is reported lost after a 10-minute grace period with a re-dispatch hint. A 20-second recovery scan plus an open-turn-less `turn/end` fallback make this idempotent — a dispatch is reported once (`reported` is persisted after delivery).
+- **The board no longer marks running rows as 「已中止」 on load.** A row stays `running` across a reload and is resolved by the recovery scan; 「已中止」 is only used when the turn really ended with an abort reason.
+- **Delivery is not dropped when the coordinator or `sessionController` is momentarily unavailable** — the outbox retries instead of clearing.
+
+### Tests
+
+- 25 tests pass (19 → 25): board v2 `reported` / `recover` / `reopen` / `markReported`, `findDispatchOutcome`, and four restart simulations (ended turn reported once as 重启补收, in-flight turn re-attached and settled by its real `turn/end`, never-consumed dispatch reported lost while a fresh one is left alone, legacy 「中断」 row resolved from the session record).
+
 ## [0.3.1] - 2026-12-20
 
 ### Changed

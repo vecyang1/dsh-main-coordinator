@@ -13,7 +13,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 
-const VERSION = 1
+const VERSION = 2
 const MAX_FINISHED = 80
 const MAX_TASK_CHARS = 600
 const MAX_SUMMARY_CHARS = 1200
@@ -42,6 +42,12 @@ function normalizeTask(raw) {
   const sessionId = asText(entry.sessionId)
   if (messageId === '' || sessionId === '') return undefined
   const status = entry.status === 'running' || entry.status === 'done' || entry.status === 'failed' ? entry.status : 'failed'
+  const reported = typeof entry.reported === 'boolean'
+    ? entry.reported
+    // Rows written before `reported` existed were assumed delivered, except
+    // the old "interrupted" rows: those are exactly the ones we never managed
+    // to report, so a recovery scan should look at them again.
+    : status === 'running' ? false : asText(entry.summary) !== INTERRUPTED_SUMMARY
   const task = {
     messageId,
     sessionId,
@@ -52,6 +58,7 @@ function normalizeTask(raw) {
     dispatchedAt: Number.isFinite(entry.dispatchedAt) ? entry.dispatchedAt : 0,
     status,
     summary: clipText(asText(entry.summary), MAX_SUMMARY_CHARS),
+    reported,
   }
   if (Number.isFinite(entry.finishedAt)) task.finishedAt = entry.finishedAt
   return task
@@ -81,18 +88,10 @@ export function createBoard({ filePath, now = () => Date.now(), logger = () => {
     }
     const raw = Array.isArray(parsed?.tasks) ? parsed.tasks : []
     tasks = raw.map(normalizeTask).filter((entry) => entry !== undefined)
-    // A running row cannot survive a host restart or plugin reload: the relay's
-    // pending map is in-memory, so no report will ever arrive for it. Mark it
-    // interrupted instead of leaving a forever-spinning row in the UI.
-    let changed = false
-    for (const task of tasks) {
-      if (task.status !== 'running') continue
-      task.status = 'failed'
-      task.finishedAt = now()
-      task.summary = task.summary !== '' ? task.summary : INTERRUPTED_SUMMARY
-      changed = true
-    }
-    if (changed) save()
+    // A running row is NOT failed here any more: the relay restores its pending
+    // records from this ledger and runs a recovery scan that checks the session
+    // record to find out whether the dispatched turn ended while the plugin was
+    // away (see relay.js recover()).
   }
 
   function save() {
@@ -107,11 +106,11 @@ export function createBoard({ filePath, now = () => Date.now(), logger = () => {
   }
 
   function prune() {
-    const finished = tasks.filter((task) => task.status !== 'running').sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0))
+    const finished = tasks.filter((task) => task.status !== 'running' && task.reported !== false).sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0))
     if (finished.length <= MAX_FINISHED) return false
     const keep = new Set(finished.slice(0, MAX_FINISHED).map((task) => task.messageId))
     const before = tasks.length
-    tasks = tasks.filter((task) => task.status === 'running' || keep.has(task.messageId))
+    tasks = tasks.filter((task) => task.status === 'running' || task.reported === false || keep.has(task.messageId))
     return tasks.length !== before
   }
 
@@ -135,6 +134,7 @@ export function createBoard({ filePath, now = () => Date.now(), logger = () => {
       dispatchedAt: Number.isFinite(record.dispatchedAt) ? record.dispatchedAt : now(),
       status: 'running',
       summary: '',
+      reported: false,
     })
     prune()
     save()
@@ -152,8 +152,66 @@ export function createBoard({ filePath, now = () => Date.now(), logger = () => {
     task.status = status === 'done' ? 'done' : 'failed'
     task.finishedAt = now()
     task.summary = clipText(asText(summary), MAX_SUMMARY_CHARS)
+    task.reported = false
     prune()
     save()
+  }
+
+  /**
+   * Re-settle a row from a recovery scan: allowed for a running row or for an
+   * unreported one (e.g. an old "interrupted" row) even though it already has a
+   * finished status. Rows the coordinator was already told about are never
+   * rewritten.
+   * @param {string} messageId
+   * @param {'done' | 'failed'} status
+   * @param {string} summary
+   */
+  function recover(messageId, status, summary) {
+    const task = tasks.find((entry) => entry.messageId === messageId)
+    if (task === undefined) return
+    if (task.status !== 'running' && task.reported !== false) return
+    task.status = status === 'done' ? 'done' : 'failed'
+    task.finishedAt = now()
+    task.summary = clipText(asText(summary), MAX_SUMMARY_CHARS)
+    task.reported = false
+    prune()
+    save()
+  }
+
+  /**
+   * A recovery scan found the dispatched turn still in flight: put the row back
+   * into the running state so live tracking can settle it when it ends.
+   * @param {string} messageId
+   */
+  function reopen(messageId) {
+    const task = tasks.find((entry) => entry.messageId === messageId)
+    if (task === undefined || task.status === 'running') return
+    task.status = 'running'
+    task.summary = ''
+    task.reported = false
+    delete task.finishedAt
+    save()
+  }
+
+  /**
+   * Mark finished rows as delivered to the coordinator. Persisting this closes
+   * the crash window between "settled" and "report handed to the coordinator".
+   * @param {string[]} messageIds
+   */
+  function markReported(messageIds) {
+    const ids = new Set(Array.isArray(messageIds) ? messageIds : [])
+    let changed = false
+    for (const task of tasks) {
+      if (task.reported === true || !ids.has(task.messageId)) continue
+      task.reported = true
+      changed = true
+    }
+    if (changed) save()
+  }
+
+  /** Finished rows whose report has not been delivered yet. */
+  function unreported() {
+    return tasks.filter((task) => task.status !== 'running' && task.reported === false).map((task) => ({ ...task }))
   }
 
   /**
@@ -201,7 +259,7 @@ export function createBoard({ filePath, now = () => Date.now(), logger = () => {
 
   load()
 
-  return { open, settle, cancel, failSession, expire, list }
+  return { open, settle, cancel, failSession, expire, list, recover, reopen, markReported, unreported }
 }
 
 export { INTERRUPTED_SUMMARY, EXPIRED_SUMMARY }

@@ -3,9 +3,9 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { createBoard } from '../src/host/board.js'
+import { createBoard, INTERRUPTED_SUMMARY } from '../src/host/board.js'
 import { classifyBoardThreads, createBoardRemote, isDoneTitle } from '../src/host/board-remote.js'
-import { createRelay } from '../src/host/relay.js'
+import { createRelay, findDispatchOutcome } from '../src/host/relay.js'
 import { createUserMessage, textOf } from '../src/host/message.js'
 
 function tempBoard() {
@@ -41,8 +41,9 @@ test('board opens a running row, settles it once, and clips long text', () => {
     assert.equal(board.list()[0].status, 'done')
 
     const persisted = JSON.parse(readFileSync(file, 'utf8'))
-    assert.equal(persisted.version, 1)
+    assert.equal(persisted.version, 2)
     assert.equal(persisted.tasks[0].status, 'done')
+    assert.equal(persisted.tasks[0].reported, false)
 
     // A fresh process reads the finished row back as-is.
     const reopened = createBoard({ filePath: file })
@@ -53,7 +54,7 @@ test('board opens a running row, settles it once, and clips long text', () => {
   }
 })
 
-test('board marks rows that were running when the host went away as interrupted', () => {
+test('board keeps running rows across a reload; legacy interrupted rows are unreported', () => {
   const { file, cleanup } = tempBoard()
   try {
     writeFileSync(file, JSON.stringify({
@@ -61,15 +62,51 @@ test('board marks rows that were running when the host went away as interrupted'
       tasks: [
         { messageId: 'm1', sessionId: 's1', status: 'running', title: 'T1', dispatchedAt: 10 },
         { messageId: 'm2', sessionId: 's2', status: 'done', title: 'T2', dispatchedAt: 10, finishedAt: 20, summary: 'ok' },
+        { messageId: 'm3', sessionId: 's3', status: 'failed', title: 'T3', dispatchedAt: 10, finishedAt: 20, summary: INTERRUPTED_SUMMARY },
       ],
     }))
     const board = createBoard({ filePath: file, now: () => 50 })
     const byId = Object.fromEntries(board.list().map((task) => [task.messageId, task]))
-    assert.equal(byId.m1.status, 'failed')
-    assert.equal(byId.m1.finishedAt, 50)
-    assert.match(byId.m1.summary, /宿主重启/)
+    // A running row is no longer failed on load: the relay restores it and scans
+    // the session record to find out what really happened to its turn.
+    assert.equal(byId.m1.status, 'running')
+    assert.equal(byId.m1.reported, false)
     assert.equal(byId.m2.status, 'done')
     assert.equal(byId.m2.summary, 'ok')
+    assert.equal(byId.m2.reported, true)
+    assert.equal(byId.m3.reported, false)
+    assert.deepEqual(board.unreported().map((task) => task.messageId), ['m3'])
+    // Unreported rows are protected from the finished-history pruning.
+    board.markReported(['m3'])
+    assert.equal(board.unreported().length, 0)
+  } finally {
+    cleanup()
+  }
+})
+
+test('board recover() can re-settle a running or unreported row and reopen it', () => {
+  const { file, cleanup } = tempBoard()
+  try {
+    const board = createBoard({ filePath: file })
+    board.open({ messageId: 'm1', sessionId: 's1', title: 'T1', dispatchedAt: 10 })
+    board.recover('m1', 'done', '补收结果')
+    let task = board.list()[0]
+    assert.equal(task.status, 'done')
+    assert.equal(task.summary, '补收结果')
+    assert.equal(task.reported, false)
+    // An already reported row is never rewritten by a late recovery.
+    board.markReported(['m1'])
+    board.recover('m1', 'failed', 'late')
+    assert.equal(board.list()[0].status, 'done')
+
+    board.open({ messageId: 'm2', sessionId: 's2', title: 'T2', dispatchedAt: 10 })
+    board.recover('m2', 'failed', '中断')
+    board.markReported(['m2'])
+    board.reopen('m2')
+    task = board.list().find((entry) => entry.messageId === 'm2')
+    assert.equal(task.status, 'running')
+    assert.equal(task.summary, '')
+    assert.equal(task.reported, false)
   } finally {
     cleanup()
   }
@@ -385,4 +422,195 @@ test('client module registers the dock strip, default-collapsed, plus an optiona
   assert.ok(clientSource.includes('dsh-mc-sidesectionbtn'))
   assert.ok(clientSource.includes("section('running', 'run', t('board.section.running'), runningRows)"))
   delete globalThis.window
+})
+
+function recoveryHarness(eventsBySession, delivered) {
+  const listeners = new Map()
+  return {
+    listeners,
+    ctx: {
+      get: (key) => {
+        if (key === 'sessionController') return { resolveAgent: async () => ({ agent: { followup: (msg) => delivered.push(msg) } }) }
+        if (key === 'sessionQuery') return { readSession: async (sessionId) => ({ session: { id: sessionId }, events: eventsBySession[sessionId] ?? [] }) }
+        return undefined
+      },
+      on: (name, cb) => {
+        const arr = listeners.get(name) ?? []
+        arr.push(cb)
+        listeners.set(name, arr)
+        return () => {}
+      },
+    },
+    emit: (session, event) => listeners.get('session/event')?.forEach((fn) => fn(session, event)),
+  }
+}
+
+test('findDispatchOutcome distinguishes not found / in flight / ended', () => {
+  const events = [
+    { type: 'turn/start', data: { turn: 2 } },
+    { type: 'user/message', data: { id: 'm9', content: 'go' } },
+    { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'part' }] } } },
+  ]
+  assert.deepEqual(findDispatchOutcome([], 'm9'), { found: false })
+  assert.deepEqual(findDispatchOutcome(events, 'zzz'), { found: false })
+  const flight = findDispatchOutcome(events, 'm9')
+  assert.equal(flight.found, true)
+  assert.equal(flight.ended, false)
+  assert.equal(flight.turn, 2)
+  assert.equal(flight.answer, 'part')
+  const ended = findDispatchOutcome([...events,
+    { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'final' }] } } },
+    { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } },
+  ], 'm9')
+  assert.equal(ended.ended, true)
+  assert.equal(ended.answer, 'final')
+  assert.equal(ended.reason.kind, 'completed')
+})
+
+test('relay recovers across a simulated restart: an ended turn is reported once with 重启补收', async () => {
+  const { file, cleanup } = tempBoard()
+  try {
+    const boardBefore = createBoard({ filePath: file })
+    boardBefore.open({ messageId: 'm1', sessionId: 's1', title: '线程A', workspaceTitle: 'W', task: '做A', mode: 'followup', dispatchedAt: Date.now() - 600_000 })
+
+    const delivered = []
+    const h = recoveryHarness({
+      s1: [
+        { type: 'turn/start', data: { turn: 7 } },
+        { type: 'user/message', data: { id: 'm1', content: '做A' } },
+        { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'A 已完成' }] } } },
+        { type: 'turn/end', data: { turn: 7, reason: { kind: 'completed' } } },
+      ],
+    }, delivered)
+    const boardAfter = createBoard({ filePath: file })
+    const relay = createRelay({ ctx: h.ctx, getCoordinatorId: () => 'coord', board: boardAfter })
+    const dispose = relay.subscribe()
+    relay.restore()
+    await relay.recover()
+    await relay.flush()
+
+    assert.equal(delivered.length, 1)
+    const text = textOf(delivered[0].content)
+    assert.match(text, /【线程回报】/)
+    assert.match(text, /A 已完成/)
+    assert.match(text, /重启补收/)
+    const task = boardAfter.list()[0]
+    assert.equal(task.status, 'done')
+    assert.equal(task.reported, true)
+    assert.equal(task.summary, 'A 已完成')
+    dispose()
+
+    // A second restart must not report the same dispatch again.
+    const relay2 = createRelay({ ctx: h.ctx, getCoordinatorId: () => 'coord', board: createBoard({ filePath: file }) })
+    relay2.restore()
+    await relay2.recover()
+    await relay2.flush()
+    assert.equal(delivered.length, 1)
+  } finally {
+    cleanup()
+  }
+})
+
+test('relay re-attaches live tracking to a restored dispatch whose turn is still in flight', async () => {
+  const { file, cleanup } = tempBoard()
+  try {
+    const before = createBoard({ filePath: file })
+    before.open({ messageId: 'm2', sessionId: 's2', title: '线程B', workspaceTitle: 'W', task: '做B', dispatchedAt: Date.now() })
+    const delivered = []
+    const h = recoveryHarness({
+      s2: [
+        { type: 'turn/start', data: { turn: 5 } },
+        { type: 'user/message', data: { id: 'm2', content: '做B' } },
+        { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '中间结果' }] } } },
+      ],
+    }, delivered)
+    const board = createBoard({ filePath: file })
+    const relay = createRelay({ ctx: h.ctx, getCoordinatorId: () => 'coord', board })
+    const dispose = relay.subscribe()
+    relay.restore()
+    await relay.recover()
+
+    assert.equal(board.list()[0].status, 'running')
+    assert.equal(relay.hasPending('s2'), true)
+    assert.equal(delivered.length, 0)
+
+    h.emit({ id: 's2' }, { type: 'turn/end', data: { turn: 5, reason: { kind: 'completed' } } })
+    assert.equal(board.list()[0].status, 'done')
+    assert.equal(board.list()[0].summary, '中间结果')
+    await relay.flush()
+    assert.equal(delivered.length, 1)
+    const text = textOf(delivered[0].content)
+    assert.match(text, /中间结果/)
+    assert.equal(text.includes('重启补收'), false)
+    assert.equal(board.list()[0].reported, true)
+    dispose()
+  } finally {
+    cleanup()
+  }
+})
+
+test('relay reports a restored dispatch as lost when its message never reached the session record', async () => {
+  const { file, cleanup } = tempBoard()
+  try {
+    const before = createBoard({ filePath: file })
+    before.open({ messageId: 'm3', sessionId: 's3', title: '线程C', dispatchedAt: Date.now() - 11 * 60 * 1000 })
+    before.open({ messageId: 'm4', sessionId: 's4', title: '线程D', dispatchedAt: Date.now() })
+    const delivered = []
+    const h = recoveryHarness({ s3: [{ type: 'turn/start', data: { turn: 1 } }], s4: [] }, delivered)
+    const board = createBoard({ filePath: file })
+    const relay = createRelay({ ctx: h.ctx, getCoordinatorId: () => 'coord', board })
+    const dispose = relay.subscribe()
+    relay.restore()
+    await relay.recover()
+    await relay.flush()
+
+    const byId = Object.fromEntries(board.list().map((task) => [task.messageId, task]))
+    assert.equal(byId.m3.status, 'failed')
+    assert.match(byId.m3.summary, /未在会话记录中找到/)
+    assert.equal(byId.m3.reported, true)
+    // A freshly dispatched row missing from the record is left alone for now.
+    assert.equal(byId.m4.status, 'running')
+    assert.equal(relay.hasPending('s4'), true)
+    assert.equal(delivered.length, 1)
+    assert.match(textOf(delivered[0].content), /重启补收/)
+    dispose()
+  } finally {
+    cleanup()
+  }
+})
+
+test('relay resolves a legacy interrupted row from the session record after reload', async () => {
+  const { file, cleanup } = tempBoard()
+  try {
+    writeFileSync(file, JSON.stringify({
+      version: 1,
+      tasks: [
+        { messageId: 'm5', sessionId: 's5', status: 'failed', title: '线程E', workspaceTitle: 'W', dispatchedAt: 100, finishedAt: 9999999999999, summary: INTERRUPTED_SUMMARY },
+      ],
+    }))
+    const delivered = []
+    const h = recoveryHarness({
+      s5: [
+        { type: 'turn/start', data: { turn: 9 } },
+        { type: 'user/message', data: { id: 'm5', content: 'go' } },
+        { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '旧任务其实成功' }] } } },
+        { type: 'turn/end', data: { turn: 9, reason: { kind: 'completed' } } },
+      ],
+    }, delivered)
+    const board = createBoard({ filePath: file })
+    const relay = createRelay({ ctx: h.ctx, getCoordinatorId: () => 'coord', board })
+    const dispose = relay.subscribe()
+    relay.restore()
+    await relay.recover()
+    await relay.flush()
+    const task = board.list()[0]
+    assert.equal(task.status, 'done')
+    assert.equal(task.summary, '旧任务其实成功')
+    assert.equal(task.reported, true)
+    assert.equal(delivered.length, 1)
+    assert.match(textOf(delivered[0].content), /重启补收/)
+    dispose()
+  } finally {
+    cleanup()
+  }
 })

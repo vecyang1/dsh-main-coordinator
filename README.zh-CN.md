@@ -75,16 +75,17 @@ dsh plugin --profile desktop add github:vecyang1/dsh-main-coordinator
 3. 结算时生成 ≤1200 字符的回报：线程标题/id、工作区、结局（完成/失败/中止等）、摘要（优先取最后一段非空助手文本，否则退化为任务文本）、行动建议。
 4. 同一时刻完成的多条回报合并成一条消息；投递失败按退避重试。
 5. 投递走 `sessionController.resolveAgent(coordinatorId).followup(createUserMessage(...))`：协调线程忙时排到下一回合，空闲时立即唤醒。协调线程自己的回合会被跳过，也不会给自己发回报。
+6. **重启恢复（补收）**：`board.json` 给每条派发记 `reported` 标记，`running` 行在重载后原样保留。插件加载和每 20 秒的扫描会用 `sessionQuery.readSession` 回放目标线程的会话记录：回合已结束 → 按真实结局补结算并回报（条目标 `重启补收`）；回合仍在进行 → 重新挂上 `turn/end` 实时跟踪；派发消息从未进入任何回合 → 报失败并建议重新派发。同一个 messageId 只回报一次（送达后才把 `reported` 写为 true）。
 
 每次派发也会以 `status: "running"` 写入看板账本，并在生成回报的同一时刻结算（`done` / `failed` + 摘要）；协调线程的客户端细条在可见时轮询只读远程 `remote.mainCoordinator.board()`。没有 UI 的 profile（非 web）里工具照常工作，账本只是可选的只读视图。
 
 ## 状态与自愈
 
 - `~/.dsh/main-coordinator/state.json`：`{ version, coordinatorId, workspaceId, updatedAt }`。`workspaceId` 仅为向后兼容保留，现在恒为 `undefined`。
-- `~/.dsh/main-coordinator/board.json`：派发看板（`{ version, tasks }`，只保留最近的已结束行；宿主重启时仍为 `running` 的行会以「中断」载入）。
+- `~/.dsh/main-coordinator/board.json`：派发看板（`{ version, tasks }`，version 2；`reported` 标记回报是否已送达，`running` 行与未送达行不会被清理）。
 - 插件加载时先移除遗留的“主协调台”工作区登记（`workspaceRegistry.delete`；目录与日志保留），再复用持久化的协调线程；若它被归档或不存在，则新建一个（`cwd` 为 `~/.dsh/main-coordinator/workspace`，**不**传 `workspaceId`），改名 `主协调 · Main Coordinator` 并置顶。
 - 新建协调线程时，插件会**先**把 `coordinatorId` 写入运行时 state，**再**调用 `sessionController.create({ cwd: workspaceDir, sessionId })`，保证 `agent/created` 上的工具门禁能认出它是协调线程。（被 restrict 过的 agent 无法事后解除限制——restriction 与 agent 同生命周期。）
-- relay 队列只在内存里。若某个已派发线程运行期间 DSH 重启，这一轮的回报会丢；协调线程可用 `mc_thread_status` / `mc_read_thread` 重新读取。
+- 待回报记录（pending）与未送达队列（outbox）都可由账本重建：重启后 `restore()` 从 `board.json` 恢复 pending，`recover()` 用会话记录补收/重挂/判丢。看板里的「已中止」只在回合真的以 abort 类原因结束时出现，不再用于“宿主重启”这种未知结局。
 
 ## 项目结构
 

@@ -77,16 +77,17 @@ All arguments are validated against the host's supported JSON Schema subset (`ty
 3. On settlement the relay builds a report of at most ~1200 characters: thread title and id, workspace, outcome (completed / failed / aborted / …), a summary (the last non-empty assistant text of the turn, falling back to the task text), and suggested next actions.
 4. Reports that finish close together are merged into one message; delivery failures are retried with backoff.
 5. Delivery uses `sessionController.resolveAgent(coordinatorId).followup(createUserMessage(...))`: if the coordinator is busy the report queues for its next turn; if it is idle the report wakes it. Turns of the coordinator itself are skipped, and dispatches cannot report to themselves.
+6. **Restart recovery.** `board.json` keeps a `reported` flag per dispatch and keeps `running` rows across reloads. On load (and every 20 seconds) the relay replays the target thread's session record via `sessionQuery.readSession`: a turn that ended while the plugin was away is settled with its real outcome and reported with a `重启补收` (recovered) marker; a turn still in flight is re-attached to live `turn/end` tracking; a dispatched message that never reached a turn is reported as lost with a hint to re-dispatch. A dispatch is reported at most once (`reported` is persisted after delivery).
 
 Each dispatch is also written to the board ledger with `status: "running"` and settled (`done` / `failed` + summary) at the same moment the report is built; the coordinator's client strip polls a read-only remote (`remote.mainCoordinator.board()`) while it is visible. Without the UI (non-web profile) the tools still work; the ledger is just an optional read model.
 
 ## State and self-healing
 
 - `~/.dsh/main-coordinator/state.json` holds `{ version, coordinatorId, workspaceId, updatedAt }`; `workspaceId` is kept only for compatibility and is now always `undefined`.
-- `~/.dsh/main-coordinator/board.json` holds the dispatch board (`{ version, tasks }`, newest rows kept; rows that were `running` when the host went away load as interrupted).
+- `~/.dsh/main-coordinator/board.json` holds the dispatch board (`{ version: 2, tasks }`; `reported` tracks whether the report was delivered, and `running` / unreported rows are never pruned).
 - On load the plugin first removes the legacy `主协调台` workspace registration (`workspaceRegistry.delete`; directory and logs are kept), then reuses the persisted coordinator thread. If it was archived or no longer exists, the plugin creates a new coordinator thread (with `cwd` = `~/.dsh/main-coordinator/workspace` and **no** `workspaceId`), renames it `主协调 · Main Coordinator` and pins it.
 - When creating the coordinator the plugin writes `coordinatorId` into runtime state *before* calling `sessionController.create({ cwd: workspaceDir, sessionId })`, so the tool gate on `agent/created` recognises the new thread as the coordinator. (An agent whose tools were restricted cannot be un-restricted later; the restriction lives as long as the agent.)
-- The relay queue is in-memory only. If DSH restarts while a dispatched thread is mid-turn, that turn's report is lost; the coordinator can recover by reading the thread again with `mc_thread_status` / `mc_read_thread`.
+- Pending dispatches and the delivery outbox are rebuilt from the ledger after a restart: `restore()` reloads pending records from `board.json` and `recover()` settles / re-attaches / reports-lost from the session record. The board label 「已中止」 is now only used when the turn really ended with an abort reason, not for an unknown outcome caused by a reload.
 
 ## Project layout
 

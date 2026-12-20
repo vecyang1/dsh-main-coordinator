@@ -287,7 +287,18 @@ export function apply(ctx) {
   // ------------------------------------------------------------------
   ctx.effect(() => {
     const dispose = relay.subscribe()
-    return () => dispose()
+    // Rebuild pending dispatches from the durable board and immediately scan
+    // for turns that ended while the plugin was reloading / the host was down.
+    relay.restore()
+    void relay.recover()
+    const scanTimer = setInterval(() => {
+      void relay.recover()
+    }, 20000)
+    if (typeof scanTimer.unref === 'function') scanTimer.unref()
+    return () => {
+      clearInterval(scanTimer)
+      dispose()
+    }
   }, 'dsh-main-coordinator: 线程回报订阅')
 
   // ------------------------------------------------------------------
@@ -455,6 +466,7 @@ export function apply(ctx) {
     booting = true
     void ensureCoordinator().then((ok) => {
       booting = false
+      if (ok) void relay.recover()
       if (ok || disposed) return
       if (Date.now() - startedAt > 120000) {
         logger('dsh-main-coordinator: 主协调线程初始化失败（超时放弃）')
